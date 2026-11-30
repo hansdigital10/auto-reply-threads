@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Threads Auto-Reply & AI Studio</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-icon">@</div>
+        <div>
+          <h1>Threads AI</h1>
+          <span>Auto-Reply Studio</span>
+        </div>
+      </div>
+
+      <nav class="nav-menu">
+        <button class="nav-btn active" data-tab="dashboard">Dashboard</button>
+        <button class="nav-btn" data-tab="inbox">Inbox &amp; Komentar</button>
+        <button class="nav-btn" data-tab="outreach">Cari &amp; Balas Orang</button>
+        <button class="nav-btn" data-tab="rules">Aturan &amp; AI</button>
+        <button class="nav-btn" data-tab="autopost">Auto-Post AI</button>
+        <button class="nav-btn" data-tab="settings">Koneksi &amp; Pengaturan</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div id="accountBadge" class="account-pill">
+          <span class="dot dot-demo"></span>
+          <div class="account-pill-text">
+            <strong id="sidebarUsername">@akun_demo_threads</strong>
+            <small id="sidebarMode">Mode Demo</small>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <header class="topbar">
+        <div>
+          <h2 id="pageTitle">Dashboard</h2>
+          <p id="pageSubtitle" class="muted">Pantau status auto-reply dan aktivitas akun Threads Anda.</p>
+        </div>
+        <div class="topbar-actions">
+          <button id="btnScanNow" class="btn btn-secondary">Scan &amp; Balas Sekarang</button>
+          <button id="btnToggleWorker" class="btn btn-primary">Aktifkan Auto-Reply</button>
+          <button id="btnStopScan" class="btn btn-danger">Stop</button>
+        </div>
+      </header>
+
+      <div id="toast" class="toast hidden"></div>
+
+      <!-- TAB: DASHBOARD -->
+      <section id="tab-dashboard" class="tab-panel active">
+        <div class="stats-grid">
+          <div class="stat-card">
+            <span class="stat-label">Status Worker</span>
+            <strong id="statWorker" class="stat-value">Berhenti</strong>
+            <small id="statInterval" class="muted">Interval: 60 detik</small>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">Total Komentar Dibalas</span>
+            <strong id="statReplied" class="stat-value">0</strong>
+            <small class="muted">Tercatat di riwayat lokal</small>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">Aturan Aktif</span>
+            <strong id="statRules" class="stat-value">0</strong>
+            <small class="muted">Keyword + AI Fallback</small>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">Kuota Balas Harian</span>
+            <strong id="statQuota" class="stat-value">0 / 1000</strong>
+            <small id="statGemini" class="muted">Gemini AI: Belum diset</small>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>Log Aktivitas Terbaru</h3>
+            <button id="btnClearLogs" class="btn btn-ghost btn-sm">Bersihkan Log</button>
+          </div>
+          <div id="logsContainer" class="logs-list">
+            <p class="muted">Memuat log...</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: INBOX & KOMENTAR -->
+      <section id="tab-inbox" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <h3>Postingan &amp; Komentar Masuk</h3>
+            <button id="btnRefreshInbox" class="btn btn-secondary btn-sm">Muat Ulang</button>
+          </div>
+          <div id="demoCommentBox" class="demo-box hidden">
+            <strong>Simulasi Komentar Masuk (Mode Demo)</strong>
+            <div class="demo-form">
+              <select id="demoThreadSelect"></select>
+              <input type="text" id="demoUsername" placeholder="Username (mis. rina_aff)" />
+              <input type="text" id="demoCommentText" placeholder="Tulis komentar (mis. Spill link kak!)" />
+              <button id="btnAddDemoComment" class="btn btn-primary btn-sm">+ Kirim Komentar</button>
+            </div>
+          </div>
+          <div id="inboxContainer" class="inbox-list">
+            <p class="muted">Memuat postingan...</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: CARI & BALAS ORANG (OUTREACH) -->
+      <section id="tab-outreach" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <h3>Auto-Reply Postingan Orang Lain (Keyword Search)</h3>
+          </div>
+          <p class="muted" style="margin-top:0;">
+            Cari postingan publik di Threads lewat <strong>Apify (Mamba Labs)</strong> dan balas langsung dari aplikasi ini (tanpa copy-paste &amp; tanpa App Review Meta).
+          </p>
+          <div class="btn-row" style="margin-bottom:14px;align-items:center;">
+            <button id="btnBrowserLogin" class="btn btn-secondary btn-sm">Login Threads di Browser (Sekali Saja)</button>
+            <span id="browserStatusBadge" class="badge">Memeriksa status browser...</span>
+          </div>
+          <div class="form-row" style="align-items:end;">
+            <label class="checkbox-row">
+              <input type="checkbox" id="outreachEnabledToggle" />
+              <span>Aktifkan Auto-Reply Postingan Publik saat Worker/Scan berjalan</span>
+            </label>
+            <label>
+              Maks Balasan Publik / Scan
+              <input type="number" id="outreachMaxReplies" min="1" max="25" value="5" />
+            </label>
+          </div>
+          <button id="btnSaveOutreachConfig" class="btn btn-primary btn-sm" style="margin-top:12px;">Simpan Pengaturan Outreach</button>
+        </div>
+
+        <div class="two-col">
+          <div class="card">
+            <div class="card-header">
+              <h3>Tambah Target Keyword Pencarian</h3>
+            </div>
+            <form id="searchRuleForm" class="form-stack">
+              <label>
+                Nama Target
+                <input type="text" id="sRuleName" placeholder="Contoh: Orang Susah Cari Kerja" required />
+              </label>
+              <label>
+                Kata Kunci Pencarian (pisahkan dengan koma)
+                <input type="text" id="sRuleKeywords" placeholder="susah cari kerja, butuh kerja, capek ngelamar" required />
+              </label>
+              <label>
+                Mode Balasan
+                <select id="sRuleMode">
+                  <option value="ai">Generate AI (Gemini - Kontekstual)</option>
+                  <option value="template">Template Langsung</option>
+                </select>
+              </label>
+              <label>
+                Panduan / Template Balasan (gunakan {username} untuk mention)
+                <textarea id="sRuleTemplate" rows="3" placeholder="Semangat @{username}! Kalau mau rapihin CV ATS atau coba automation apply kerja biar cepat dapet panggilan, kabari aja ya 🙏"></textarea>
+              </label>
+              <button type="submit" class="btn btn-primary">Simpan Target Pencarian</button>
+            </form>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>Cari Postingan Sekarang (Mamba Labs Apify)</h3>
+            </div>
+            <div class="form-stack">
+              <div class="btn-row">
+                <input type="text" id="manualSearchQuery" placeholder="Kata kunci Indonesia, mis. butuh jasa bikin cv, loker, susah banget cari kerja" style="flex:1;" />
+                <select id="searchProvider" style="width:155px;">
+                  <option value="chrome">Chrome Login (Lengkap)</option>
+                  <option value="apify">Apify (Mamba Labs)</option>
+                </select>
+                <select id="searchMatchMode" style="width:130px;">
+                  <option value="all_words">Semua Kata</option>
+                  <option value="phrase">Frasa Persis</option>
+                  <option value="off">Semua Hasil</option>
+                </select>
+                <button id="btnManualSearch" class="btn btn-secondary">Cari</button>
+                <button id="btnStopOutreach" class="btn btn-danger">Stop</button>
+              </div>
+              <div class="btn-row">
+                <select id="searchSortBy" style="flex:1;">
+                  <option value="recent_engaging">Terbaru &amp; Ramai Engagement</option>
+                  <option value="recent">Paling Terbaru Saja</option>
+                  <option value="engaging">Engagement Tertinggi</option>
+                </select>
+                <select id="searchMaxAge" style="flex:1;">
+                  <option value="1">Maks 24 Jam Terakhir</option>
+                  <option value="3">Maks 3 Hari Terakhir</option>
+                  <option value="7" selected>Maks 7 Hari Terakhir</option>
+                  <option value="30">Maks 30 Hari Terakhir</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label>
+                  Minimal Postingan Dicari
+                  <input type="number" id="searchMinPosts" min="1" max="50" value="20" />
+                </label>
+                <label>
+                  Durasi Cari Maks (detik)
+                  <input type="number" id="searchDurationSec" min="10" max="180" value="60" />
+                </label>
+              </div>
+              <label class="checkbox-row">
+                <input type="checkbox" id="searchIndonesiaOnly" checked />
+                <span>Filter Hanya Indonesia (otomatis buang postingan Malaysia)</span>
+              </label>
+              <small id="apifySearchNotice" class="muted">Menggunakan actor Mamba Labs (<code>2OT8K8RiEEWtaj2MW</code>) jika Apify Token sudah diisi di Pengaturan.</small>
+              <div id="batchActionBar" class="btn-row hidden" style="align-items:center;justify-content:space-between;padding:10px 12px;background:var(--surface-2);border-radius:8px;">
+                <span id="searchCountLabel" class="muted" style="font-size:13px;">0 postingan siap dibalas</span>
+                <div class="btn-row">
+                  <button id="btnBatchReply" class="btn btn-primary btn-sm">Balas Semua Hasil (AI)</button>
+                  <button id="btnStopBatch" class="btn btn-danger btn-sm">Stop</button>
+                </div>
+              </div>
+              <div id="searchPostsResult" class="inbox-list">
+                <p class="muted">Masukkan kata kunci lalu klik Cari untuk melihat postingan yang cocok.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>Daftar Target Pencarian Aktif</h3>
+          </div>
+          <div id="searchRulesList" class="rules-list"></div>
+        </div>
+      </section>
+
+      <!-- TAB: ATURAN & AI -->
+      <section id="tab-rules" class="tab-panel">
+        <div class="two-col">
+          <div class="card">
+            <div class="card-header">
+              <h3>Tambah Aturan Keyword</h3>
+            </div>
+            <form id="ruleForm" class="form-stack">
+              <label>
+                Nama Aturan
+                <input type="text" id="ruleName" placeholder="Contoh: Tanya Link Produk" required />
+              </label>
+              <label>
+                Kata Kunci (pisahkan dengan koma)
+                <input type="text" id="ruleKeywords" placeholder="spill, link, beli, harga" required />
+              </label>
+              <div class="form-row">
+                <label>
+                  Tipe Pencocokan
+                  <select id="ruleMatchType">
+                    <option value="contains">Mengandung Kata (Contains)</option>
+                    <option value="exact">Sama Persis (Exact)</option>
+                    <option value="regex">Regex</option>
+                  </select>
+                </label>
+                <label>
+                  Mode Balasan
+                  <select id="ruleMode">
+                    <option value="template">Template Langsung</option>
+                    <option value="ai">Generate AI (Gemini)</option>
+                  </select>
+                </label>
+              </div>
+              <label>
+                Template Balasan (gunakan {username} untuk mention)
+                <textarea id="ruleTemplate" rows="3" placeholder="Halo @{username}! Link produknya ada di bio ya 🙏"></textarea>
+              </label>
+              <button type="submit" class="btn btn-primary">Simpan Aturan</button>
+            </form>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>Simulator Uji Balasan</h3>
+            </div>
+            <div class="form-stack">
+              <label>
+                Contoh Konteks Postingan
+                <input type="text" id="simPostText" value="Produk viral ini lagi diskon besar, cek bio ya!" />
+              </label>
+              <label>
+                Contoh Username Komentar
+                <input type="text" id="simUsername" value="dewi_sari" />
+              </label>
+              <label>
+                Contoh Teks Komentar
+                <input type="text" id="simCommentText" placeholder="Spill link belinya dong kak!" />
+              </label>
+              <button id="btnSimulate" class="btn btn-secondary">Uji Balasan</button>
+              <div id="simResult" class="sim-result hidden"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>Daftar Aturan Aktif</h3>
+          </div>
+          <div id="rulesList" class="rules-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>Persona &amp; Prompt AI (Gemini)</h3>
+          </div>
+          <div class="form-stack">
+            <label class="checkbox-row">
+              <input type="checkbox" id="aiFallbackToggle" />
+              <span>Aktifkan AI Fallback (balas otomatis komentar yang tidak cocok dengan keyword manapun)</span>
+            </label>
+            <label>
+              System Prompt / Gaya Bahasa AI
+              <textarea id="aiSystemPrompt" rows="3"></textarea>
+            </label>
+            <button id="btnSaveAiPrompt" class="btn btn-primary btn-sm">Simpan Pengaturan AI</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: AUTO-POST AI -->
+      <section id="tab-autopost" class="tab-panel">
+        <div class="two-col">
+          <div class="card">
+            <div class="card-header">
+              <h3>Buat Postingan Threads dengan AI (Tanpa Telegram)</h3>
+            </div>
+            <form id="autoPostForm" class="form-stack">
+              <label>
+                Upload Gambar / Screenshot Produk (Opsional, dianalisis Gemini Vision)
+                <input type="file" id="postImageFile" accept="image/*" />
+              </label>
+              <label>
+                Topik / Catatan Tambahan
+                <textarea id="postTopic" rows="3" placeholder="Contoh: Produk serum wajah omset 120jt minggu ini di TikTok..."></textarea>
+              </label>
+              <label>
+                Prompt Instruksi AI
+                <textarea id="postCustomPrompt" rows="3"></textarea>
+              </label>
+              <button type="submit" id="btnGeneratePost" class="btn btn-secondary">Generate Caption AI</button>
+            </form>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>Preview &amp; Publish ke Threads</h3>
+            </div>
+            <div class="form-stack">
+              <label>
+                Teks Postingan (Maks 500 karakter)
+                <textarea id="postPreviewText" rows="6" maxlength="500" placeholder="Hasil generate AI akan muncul di sini..."></textarea>
+              </label>
+              <small id="postCharCount" class="muted">0 / 500 karakter</small>
+              <label>
+                URL Gambar Publik (Opsional, jika ingin posting dengan gambar ke Threads)
+                <input type="url" id="postImageUrl" placeholder="https://example.com/gambar.jpg" />
+              </label>
+              <button id="btnPublishPost" class="btn btn-primary">Publish ke Threads Sekarang</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: SETTINGS -->
+      <section id="tab-settings" class="tab-panel">
+        <div class="two-col">
+          <div class="card">
+            <div class="card-header">
+              <h3>Koneksi Akun Threads</h3>
+            </div>
+            <div class="form-stack">
+              <p class="muted">
+                Masukkan <strong>Threads Access Token</strong> dari Meta Developer Portal (izin: <code>threads_basic</code>, <code>threads_content_publish</code>, <code>threads_manage_replies</code>).
+              </p>
+              <label>
+                Threads Access Token <span id="tokenStatusBadge" class="badge"></span>
+                <input type="password" id="setThreadsToken" placeholder="Tempel token baru di sini..." />
+              </label>
+              <div class="btn-row">
+                <button id="btnVerifyAccount" class="btn btn-primary">Verifikasi &amp; Hubungkan</button>
+                <button id="btnRefreshToken" class="btn btn-secondary">Perpanjang Token (60 Hari)</button>
+              </div>
+              <hr class="divider" />
+              <details>
+                <summary class="muted">Opsional: Hubungkan via OAuth (App ID &amp; App Secret)</summary>
+                <div class="form-stack" style="margin-top: 12px;">
+                  <label>
+                    Threads App ID
+                    <input type="text" id="setAppId" placeholder="App ID dari Meta Developers" />
+                  </label>
+                  <label>
+                    Threads App Secret
+                    <input type="password" id="setAppSecret" placeholder="App Secret" />
+                  </label>
+                  <button id="btnOAuthConnect" class="btn btn-secondary btn-sm">Buka Halaman Login Threads OAuth</button>
+                </div>
+              </details>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>AI &amp; Pengaturan Worker</h3>
+            </div>
+            <div class="form-stack">
+              <label>
+                Google Gemini API Key <span id="geminiStatusBadge" class="badge"></span>
+                <input type="password" id="setGeminiKey" placeholder="AIzaSy..." />
+              </label>
+              <label>
+                Apify API Token (untuk Cari Postingan Publik via Mamba Labs) <span id="apifyStatusBadge" class="badge"></span>
+                <input type="password" id="setApifyToken" placeholder="apify_api_..." />
+              </label>
+              <label>
+                Model Gemini
+                <select id="setGeminiModel">
+                  <option value="gemini-3.8-flash">gemini-3.8-flash (Cepat &amp; Terbaru)</option>
+                  <option value="gemini-3.1-pro-preview">gemini-3.1-pro-preview (Analisis Mendalam)</option>
+                </select>
+              </label>
+              <div class="form-row">
+                <label>
+                  Interval Cek (detik)
+                  <input type="number" id="setPollInterval" min="10" max="3600" value="60" />
+                </label>
+                <label>
+                  Maks Balasan / Scan
+                  <input type="number" id="setMaxReplies" min="1" max="50" value="10" />
+                </label>
+              </div>
+              <label class="checkbox-row">
+                <input type="checkbox" id="setDemoMode" />
+                <span>Mode Demo / Sandbox (uji coba aman tanpa memposting ke Threads asli)</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="setDryRun" />
+                <span>Dry-Run Mode (simulasi log tanpa mengirim balasan sungguhan)</span>
+              </label>
+              <button id="btnSaveSettings" class="btn btn-primary">Simpan Semua Pengaturan</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

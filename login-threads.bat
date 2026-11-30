@@ -1,0 +1,3 @@
+@echo off
+echo Membuka Google Chrome untuk login Threads (@liebertstore_)...
+start "" "C:\Program Files\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222 --user-data-dir="d:\AI\AUTOMATION REPLY THREADS\data\threads-chrome-profile" --start-maximized "https://www.threads.com/login"
