@@ -4,6 +4,10 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function jitter(ms) {
+  return Math.round(ms * (0.7 + Math.random() * 0.6));
+}
+
 function matchRule(commentText, rules) {
   const text = String(commentText || '');
   const lower = text.toLowerCase();
@@ -186,12 +190,13 @@ class AutoReplyEngine {
                 commentText: comment.text,
                 commentUsername: comment.username,
                 ruleTemplate: matchedRule ? matchedRule.replyTemplate : '',
+                mode: 'ai',
               });
               replyText = aiRes.text;
               replySource = aiRes.source;
             }
 
-            if (!replyText) {
+            if (!replyText || replySource === 'ai-failed') {
               summary.skipped++;
               continue;
             }
@@ -267,22 +272,56 @@ class AutoReplyEngine {
       summary.finishedAt = new Date().toISOString();
 
       // Phase 2: Public Keyword Search Auto-Reply (Outreach to random people's posts)
-      if (settings.keywordSearchEnabled) {
+      const quota = this.store.getOutreachQuota();
+      if (settings.keywordSearchEnabled && !quota.enabled) {
+        this.store.addLog(
+          'info',
+          'OUTREACH_DISABLED',
+          'Outreach dilewati: batas outreach per hari untuk akun ini diset 0 (nonaktif).'
+        );
+      } else if (settings.keywordSearchEnabled && quota.remaining <= 0) {
+        this.store.addLog(
+          'warning',
+          'OUTREACH_DAILY_LIMIT',
+          `Outreach dilewati: batas harian tercapai (${quota.used}/${quota.limit} dalam 24 jam terakhir).`
+        );
+      } else if (settings.keywordSearchEnabled) {
         const searchRules = this.store.getSearchRules().filter((r) => r.enabled);
-        const maxPublic = Math.max(1, Number(settings.maxPublicRepliesPerRun) || 5);
+        const maxPublic = Math.max(
+          1,
+          Math.min(Number(settings.maxPublicRepliesPerRun) || 5, quota.remaining)
+        );
+        const outreachDelayMs = this.threadsApi.isDemoMode()
+          ? delayMs
+          : Math.max(delayMs, (Number(settings.outreachDelaySeconds) || 45) * 1000);
         let publicReplied = 0;
 
         for (const sRule of searchRules) {
-          if (publicReplied >= maxPublic) break;
-          const useApify = Boolean(this.apifySearch && this.apifySearch.hasToken() && !this.threadsApi.isDemoMode());
+          if (this.abortRequested || publicReplied >= maxPublic) break;
+          const useChrome = Boolean(
+            !this.threadsApi.isDemoMode() && this.browserReply && this.browserReply.getStatus().available
+          );
+          const useApify = Boolean(
+            !useChrome && this.apifySearch && this.apifySearch.hasToken() && !this.threadsApi.isDemoMode()
+          );
           const keywordBatches = useApify ? [sRule.keywords || []] : (sRule.keywords || []).map((k) => [k]);
 
           for (const kwBatch of keywordBatches) {
-            if (publicReplied >= maxPublic || !kwBatch.length) break;
+            if (this.abortRequested || publicReplied >= maxPublic || !kwBatch.length) break;
             const kwLabel = kwBatch.join(', ');
             let posts = [];
             try {
-              if (useApify) {
+              if (useChrome) {
+                posts = await this.browserReply.searchPosts({
+                  query: kwBatch[0],
+                  minPosts: Math.max(5, maxPublic),
+                  maxPosts: 15,
+                  searchDurationSec: 25,
+                  indonesiaOnly: true,
+                  maxAgeDays: 7,
+                  sortBy: 'recent_engaging',
+                });
+              } else if (useApify) {
                 posts = await this.apifySearch.searchPosts({
                   keywords: kwBatch,
                   maxPostsPerKeyword: 10,
@@ -307,12 +346,15 @@ class AutoReplyEngine {
             }
 
             for (const post of posts) {
-              if (publicReplied >= maxPublic) break;
+              if (this.abortRequested || publicReplied >= maxPublic) break;
               if (!post || !post.id || !post.text) continue;
               if (ownerUsername && String(post.username || '').toLowerCase() === ownerUsername) {
                 continue;
               }
               if (this.store.hasReplied(post.id)) {
+                continue;
+              }
+              if (this.store.wasOutreachedRecently(post.username)) {
                 continue;
               }
               if (
@@ -335,12 +377,14 @@ class AutoReplyEngine {
                     commentText: post.text,
                     commentUsername: post.username || 'kak',
                     ruleTemplate: sRule.replyTemplate || '',
+                    isOutreach: true,
+                    mode: 'ai',
                   });
                   replyText = aiRes.text;
                   replySource = aiRes.source;
                 }
 
-                if (!replyText) continue;
+                if (!replyText || replySource === 'ai-failed') continue;
 
                 if (settings.dryRun) {
                   publicReplied++;
@@ -352,9 +396,9 @@ class AutoReplyEngine {
                   );
                 } else {
                   let published;
-                  if (useApify) {
-                    if (!this.browserReply || !this.browserReply.getStatus().profileInitialized) {
-                      throw new Error('Belum login Threads di Browser (klik Login Threads di tab Cari & Balas Orang).');
+                  if (useChrome || useApify) {
+                    if (!this.browserReply || !this.browserReply.getStatus().available) {
+                      throw new Error('Google Chrome tidak ditemukan untuk mengirim balasan.');
                     }
                     published = await this.browserReply.replyToPost({
                       postUrl: post.permalink,
@@ -392,8 +436,8 @@ class AutoReplyEngine {
                     'PUBLIC_AUTO_REPLY_SENT',
                     `Membalas postingan publik @${post.username || 'user'} (${kwLabel}): "${replyText}"`
                   );
-                  if (delayMs > 0 && publicReplied < maxPublic) {
-                    await sleep(delayMs);
+                  if (outreachDelayMs > 0 && publicReplied < maxPublic) {
+                    await sleep(jitter(outreachDelayMs));
                   }
                 }
               } catch (err) {

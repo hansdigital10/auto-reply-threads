@@ -27,6 +27,10 @@
       </nav>
 
       <div class="sidebar-footer">
+        <label class="account-switcher">
+          <span class="muted">Akun aktif</span>
+          <select id="accountSwitcher" title="Pindah akun Threads"></select>
+        </label>
         <div id="accountBadge" class="account-pill">
           <span class="dot dot-demo"></span>
           <div class="account-pill-text">
@@ -74,6 +78,11 @@
             <span class="stat-label">Kuota Balas Harian</span>
             <strong id="statQuota" class="stat-value">0 / 1000</strong>
             <small id="statGemini" class="muted">Gemini AI: Belum diset</small>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">Outreach 24 Jam (Akun Aktif)</span>
+            <strong id="statOutreach" class="stat-value">0 / 0</strong>
+            <small id="statAccountType" class="muted">Jenis akun</small>
           </div>
         </div>
 
@@ -343,6 +352,14 @@
                 Prompt Instruksi AI
                 <textarea id="postCustomPrompt" rows="3"></textarea>
               </label>
+              <label>
+                Mesin AI (Copywriting Anti-Slop)
+                <select id="postProvider">
+                  <option value="auto">Otomatis (Gemini -&gt; Ollama)</option>
+                  <option value="ollama">Ollama Lokal (Gratis &amp; Anti-Slop)</option>
+                  <option value="gemini">Google Gemini</option>
+                </select>
+              </label>
               <button type="submit" id="btnGeneratePost" class="btn btn-secondary">Generate Caption AI</button>
             </form>
           </div>
@@ -365,11 +382,154 @@
             </div>
           </div>
         </div>
+
+        <div class="card" id="storyCard" style="margin-top: 20px;">
+          <div class="card-header">
+            <h3>Cerita Affiliate (Thread Berantai)</h3>
+          </div>
+          <p class="muted">
+            AI menulis cerita bersambung yang mengarah ke produk. <strong>Link dipasang oleh aplikasi</strong>
+            (bukan AI) di balasan terakhir, lengkap dengan tulisan "link affiliate". Isi catatan keunggulan asli produk
+            supaya cerita tidak mengarang klaim.
+          </p>
+          <div class="two-col">
+            <div class="form-stack">
+              <label>
+                Produk
+                <select id="storyProduct"></select>
+              </label>
+              <details>
+                <summary class="muted">+ Tambah / kelola produk akun ini</summary>
+                <div class="form-stack" style="margin-top: 12px;">
+                  <label>Nama produk <input type="text" id="prodName" placeholder="Contoh: Serum Vit C" /></label>
+                  <label>Link affiliate <input type="url" id="prodLink" placeholder="https://s.shopee.co.id/..." /></label>
+                  <label>Catatan keunggulan asli (sumber fakta untuk AI)
+                    <textarea id="prodNotes" rows="3" placeholder="Contoh: ringan, cepat meresap, ada versi 30ml"></textarea>
+                  </label>
+                  <div class="btn-row">
+                    <button id="btnAddProduct" class="btn btn-secondary btn-sm" type="button">Simpan Produk</button>
+                    <button id="btnDeleteProduct" class="btn btn-ghost btn-sm" type="button">Hapus Produk Terpilih</button>
+                  </div>
+                </div>
+              </details>
+              <label>
+                Sudut cerita / situasi
+                <textarea id="storyAngle" rows="2" placeholder="Contoh: kulit kusam karena sering lembur"></textarea>
+              </label>
+              <div class="form-row">
+                <label>
+                  Target pembaca
+                  <input type="text" id="storyAudience" placeholder="Pekerja kantoran 20-30an" />
+                </label>
+                <label>
+                  Gaya bahasa
+                  <input type="text" id="storyTone" value="santai, relatable" />
+                </label>
+              </div>
+              <div class="form-row">
+                <label>
+                  Jumlah bagian cerita
+                  <input type="number" id="storyParts" min="2" max="7" value="4" />
+                </label>
+                <label>
+                  Posisi link
+                  <select id="storyLinkMode">
+                    <option value="separate_reply">Balasan terakhir terpisah (disarankan)</option>
+                    <option value="last_part">Menyatu di bagian terakhir</option>
+                  </select>
+                </label>
+              </div>
+              <label class="checkbox-row">
+                <input type="checkbox" id="storyDisclosure" checked />
+                <span>Tambahkan keterangan "(link affiliate)"</span>
+              </label>
+              <label>
+                Mesin AI Cerita (Anti-Slop Copywriting)
+                <select id="storyProvider">
+                  <option value="auto">Otomatis: Gemini -&gt; Ollama (Disarankan)</option>
+                  <option value="ollama">Ollama Lokal (Gratis, Kualitas Tergantung Model)</option>
+                  <option value="gemini">Google Gemini (Paling Cerdas)</option>
+                </select>
+              </label>
+              <button id="btnGenerateStory" class="btn btn-secondary" type="button">Generate Cerita</button>
+            </div>
+
+            <div class="form-stack">
+              <div id="storyWarnings" class="muted"></div>
+              <div id="storyPartsBox"><p class="muted">Hasil cerita akan muncul di sini. Setiap bagian bisa kamu edit sebelum diterbitkan.</p></div>
+              <button id="btnPublishStory" class="btn btn-primary hidden" type="button">Terbitkan Thread Berantai</button>
+            </div>
+          </div>
+        </div>
       </section>
 
       <!-- TAB: SETTINGS -->
       <section id="tab-settings" class="tab-panel">
         <div class="two-col">
+          <div class="card">
+            <div class="card-header">
+              <h3>Akun Threads</h3>
+            </div>
+            <div id="accountList"></div>
+            <hr class="divider" />
+            <div class="form-stack">
+              <strong>Tambah akun baru</strong>
+              <div class="form-row">
+                <label>
+                  Nama akun
+                  <input type="text" id="newAccLabel" placeholder="Contoh: Akun Affiliate" />
+                </label>
+                <label>
+                  Jenis akun
+                  <select id="newAccType">
+                    <option value="cv">Jasa CV (jualan layanan)</option>
+                    <option value="affiliate" selected>Affiliate (cerita + link produk)</option>
+                    <option value="custom">Lainnya</option>
+                  </select>
+                </label>
+              </div>
+              <label>
+                Threads Access Token (opsional, bisa diisi nanti)
+                <input type="password" id="newAccToken" placeholder="Tempel token akun ini..." />
+              </label>
+              <button id="btnAddAccount" class="btn btn-primary" type="button">Tambah Akun</button>
+              <small class="muted">Tiap akun punya aturan, riwayat balasan, produk, persona, dan login browser sendiri. Saat pindah akun, worker dihentikan otomatis.</small>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>Persona &amp; Batas Outreach (akun aktif)</h3>
+            </div>
+            <div class="form-stack">
+              <label>
+                Penawaran akun (dipakai AI saat membalas postingan orang lain)
+                <textarea id="setOfferText" rows="3" placeholder="Kosongkan jika akun ini tidak melakukan outreach"></textarea>
+              </label>
+              <label>
+                Instruksi AI untuk outreach
+                <textarea id="setOutreachPrompt" rows="3"></textarea>
+              </label>
+              <div class="form-row">
+                <label>
+                  Maks outreach / 24 jam (0 = nonaktif)
+                  <input type="number" id="setMaxOutreachPerDay" min="0" max="100" value="0" />
+                </label>
+                <label>
+                  Jeda antar outreach (detik)
+                  <input type="number" id="setOutreachDelay" min="10" max="900" value="45" />
+                </label>
+              </div>
+              <label>
+                Cooldown per orang (hari, jangan balas orang yang sama lagi)
+                <input type="number" id="setOutreachCooldown" min="0" max="90" value="14" />
+              </label>
+              <button id="btnSavePersona" class="btn btn-primary" type="button">Simpan Persona &amp; Batas</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="two-col" style="margin-top: 20px;">
           <div class="card">
             <div class="card-header">
               <h3>Koneksi Akun Threads</h3>
@@ -420,10 +580,31 @@
               <label>
                 Model Gemini
                 <select id="setGeminiModel">
-                  <option value="gemini-3.8-flash">gemini-3.8-flash (Cepat &amp; Terbaru)</option>
-                  <option value="gemini-3.1-pro-preview">gemini-3.1-pro-preview (Analisis Mendalam)</option>
+                  <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Stabil &amp; Cepat)</option>
+                  <option value="gemini-flash-lite-latest">gemini-flash-lite-latest (Lite Terbaru)</option>
+                  <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite (Alternatif Stabil)</option>
+                  <option value="gemini-3.8-flash">gemini-3.8-flash</option>
                 </select>
               </label>
+              <hr class="divider" />
+              <label>
+                Ollama Lokal (untuk Cerita &amp; Copywriting Anti-Slop) <span id="ollamaStatusBadge" class="badge">Memeriksa...</span>
+                <input type="text" id="setOllamaUrl" placeholder="http://localhost:11434" />
+              </label>
+              <div class="form-row">
+                <label>
+                  Model Ollama
+                  <input type="text" id="setOllamaModel" placeholder="qwen2.5:1.5b" />
+                </label>
+                <label>
+                  Provider Default
+                  <select id="setAiProvider">
+                    <option value="auto">Auto (Gemini -&gt; Ollama)</option>
+                    <option value="ollama">Ollama Lokal</option>
+                    <option value="gemini">Google Gemini</option>
+                  </select>
+                </label>
+              </div>
               <div class="form-row">
                 <label>
                   Interval Cek (detik)

@@ -345,3 +345,11 @@ input:focus, select:focus, textarea:focus {
   .nav-menu { flex-direction: row; overflow-x: auto; }
   .main-content { padding: 16px; }
 }
+
+.account-switcher { display: flex; flex-direction: column; gap: 4px; font-size: 11px; margin-bottom: 10px; }
+.account-switcher select { width: 100%; }
+.acc-type { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: rgba(99, 102, 241, 0.15); color: var(--primary); margin-left: 6px; }
+.story-part { margin-bottom: 10px; }
+.story-part textarea { width: 100%; }
+.story-part-head { display: flex; justify-content: space-between; align-items: center; font-size: 12px; margin-bottom: 4px; }
+.log-account { font-size: 11px; color: var(--muted); margin-right: 6px; }

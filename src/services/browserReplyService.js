@@ -5,7 +5,7 @@ const puppeteer = require('puppeteer-core');
 const { sanitizeThreadsText } = require('./threadsApi');
 const { isLikelyIndonesian, extractPostIdFromUrl } = require('./apifySearchService');
 
-const PROFILE_DIR = path.join(__dirname, '../../data/threads-chrome-profile');
+const DATA_DIR = path.join(__dirname, '../../data');
 const DEBUG_DIR = path.join(__dirname, '../../data/debug');
 
 const CHROME_PATHS = [
@@ -65,6 +65,50 @@ class BrowserReplyService {
     this.isBusy = false;
     this.busySince = 0;
     this.abortRequested = false;
+    this.attachedToExisting = false;
+  }
+
+  getProfileDir() {
+    return path.join(DATA_DIR, this.store.getBrowserProfileName());
+  }
+
+  // Tutup browser yang dibuka aplikasi (dipanggil saat ganti akun supaya
+  // profil login akun lama tidak terpakai untuk akun baru).
+  async closeBrowser() {
+    const browser = this.sharedBrowser;
+    this.sharedBrowser = null;
+    this.isBusy = false;
+    if (!browser) return;
+    try {
+      if (this.attachedToExisting) {
+        await browser.disconnect();
+      } else {
+        await browser.close();
+      }
+    } catch {
+      // abaikan error saat menutup
+    }
+    this.attachedToExisting = false;
+  }
+
+  // Pastikan akun yang login di browser sama dengan akun aktif di aplikasi.
+  // Kalau halaman tidak menyediakan petunjuk akun, pengecekan dilewati.
+  async _assertExpectedAccount(page) {
+    const expected = String(this.store.getSettings().threadsUsername || '').toLowerCase();
+    if (!expected || expected === 'akun_demo_threads') return;
+    const found = await page
+      .evaluate(() => {
+        const el = document.querySelector('a[aria-label="Profile"], a[aria-label="Profil"]');
+        const href = el && el.getAttribute('href');
+        const m = href && href.match(/^\/@([^/?#]+)/);
+        return m ? m[1] : '';
+      })
+      .catch(() => '');
+    if (found && found.toLowerCase() !== expected) {
+      throw new Error(
+        `Browser sedang login sebagai @${found}, bukan @${expected} (akun aktif). Klik "Login Threads" lalu login ke akun yang benar.`
+      );
+    }
   }
 
   abortCurrentTask() {
@@ -74,7 +118,7 @@ class BrowserReplyService {
 
   getStatus() {
     const executablePath = findBrowserExecutable();
-    const profileExists = fs.existsSync(PROFILE_DIR);
+    const profileExists = fs.existsSync(this.getProfileDir());
     return {
       available: Boolean(executablePath),
       executablePath,
@@ -88,42 +132,95 @@ class BrowserReplyService {
     if (!executablePath) {
       throw new Error('Google Chrome tidak ditemukan di komputer ini.');
     }
-    if (!fs.existsSync(PROFILE_DIR)) {
-      fs.mkdirSync(PROFILE_DIR, { recursive: true });
+    const profileDir = this.getProfileDir();
+    if (!fs.existsSync(profileDir)) {
+      fs.mkdirSync(profileDir, { recursive: true });
     }
     if (this.sharedBrowser && this.sharedBrowser.connected) {
       return this.sharedBrowser;
     }
 
-    // Try connecting to a desktop-launched Chrome on port 9222 first
-    try {
-      const connectedBrowser = await puppeteer.connect({
-        browserURL: 'http://127.0.0.1:9222',
-        defaultViewport: null,
-      });
-      this.sharedBrowser = connectedBrowser;
-      connectedBrowser.on('disconnected', () => {
-        if (this.sharedBrowser === connectedBrowser) {
-          this.sharedBrowser = null;
-        }
-      });
-      return connectedBrowser;
-    } catch {
-      // Fall back to launching Chrome directly
+    // Menempel ke Chrome yang sudah jalan HANYA jika diminta lewat .env
+    // (CHROME_ATTACH_PORT=9222). Dengan banyak akun, menempel ke Chrome acak
+    // berisiko membalas dari akun yang salah.
+    const attachPort = Number(process.env.CHROME_ATTACH_PORT) || 0;
+    if (attachPort) {
+      try {
+        const connectedBrowser = await puppeteer.connect({
+          browserURL: `http://127.0.0.1:${attachPort}`,
+          defaultViewport: null,
+        });
+        this.sharedBrowser = connectedBrowser;
+        this.attachedToExisting = true;
+        connectedBrowser.on('disconnected', () => {
+          if (this.sharedBrowser === connectedBrowser) {
+            this.sharedBrowser = null;
+          }
+        });
+        return connectedBrowser;
+      } catch {
+        // Fall back to launching Chrome directly
+      }
     }
 
-    const browser = await puppeteer.launch({
-      executablePath,
-      headless: false,
-      userDataDir: PROFILE_DIR,
-      defaultViewport: null,
-      args: [
-        '--start-maximized',
-        '--disable-blink-features=AutomationControlled',
-        '--no-first-run',
-        '--no-default-browser-check',
-      ],
-    });
+    const launchChrome = async () =>
+      puppeteer.launch({
+        executablePath,
+        headless: false,
+        userDataDir: profileDir,
+        defaultViewport: null,
+        args: [
+          '--start-maximized',
+          '--disable-blink-features=AutomationControlled',
+          '--no-first-run',
+          '--no-default-browser-check',
+        ],
+      });
+
+    let browser;
+    try {
+      browser = await launchChrome();
+    } catch (err) {
+      if (!/already running/i.test(err.message)) {
+        throw err;
+      }
+      // 1. Try attaching to port 9222 if user opened login-threads.bat
+      try {
+        const connectedBrowser = await puppeteer.connect({
+          browserURL: 'http://127.0.0.1:9222',
+          defaultViewport: null,
+        });
+        this.sharedBrowser = connectedBrowser;
+        this.attachedToExisting = true;
+        connectedBrowser.on('disconnected', () => {
+          if (this.sharedBrowser === connectedBrowser) {
+            this.sharedBrowser = null;
+          }
+        });
+        return connectedBrowser;
+      } catch {
+        // 2. Otherwise kill only the stale Chrome locking this exact profileDir and relaunch
+        await new Promise((resolve) => {
+          const escapedDir = profileDir.replace(/'/g, "''");
+          execFile(
+            'powershell',
+            [
+              '-NoProfile',
+              '-Command',
+              `Get-CimInstance Win32_Process -Filter "Name = 'chrome.exe'" | Where-Object { $_.CommandLine -like '*${escapedDir}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
+            ],
+            () => resolve()
+          );
+        });
+        await sleep(800);
+        for (const lf of ['lockfile', 'SingletonLock']) {
+          try {
+            fs.unlinkSync(path.join(profileDir, lf));
+          } catch {}
+        }
+        browser = await launchChrome();
+      }
+    }
 
     this.sharedBrowser = browser;
     browser.on('disconnected', () => {
@@ -148,7 +245,7 @@ class BrowserReplyService {
     this.store.addLog(
       'info',
       'BROWSER_LOGIN_OPENED',
-      'Jendela Google Chrome (Puppeteer) dibuka ke Threads. Silakan login ke akun Anda.'
+      `Jendela Google Chrome dibuka ke Threads untuk akun "${this.store.getActiveAccount().label}". Silakan login ke akun tersebut.`
     );
     return {
       opened: true,
@@ -182,6 +279,7 @@ class BrowserReplyService {
       page = await browser.newPage();
       await page.bringToFront();
       bringChromeToFront();
+      bringChromeToFront();
       await page.goto(postUrl, { waitUntil: 'domcontentloaded', timeout: 35000 });
       await sleep(3500);
 
@@ -194,10 +292,12 @@ class BrowserReplyService {
         /login atau daftar threads|login dengan nama pengguna|log in or sign up for threads/i.test(bodyText);
 
       if (notLoggedIn) {
+        const who = this.store.getSettings().threadsUsername;
         throw new Error(
-          'Belum login di Threads pada jendela Google Chrome. Klik "Login Threads di Browser (Sekali Saja)" lalu login ke @liebertstore_ di Chrome.'
+          `Belum login di Threads pada jendela Google Chrome. Klik "Login Threads di Browser (Sekali Saja)" lalu login${who ? ` ke @${who}` : ''} di Chrome.`
         );
       }
+      await this._assertExpectedAccount(page);
 
       // Check if an inline textbox is already visible
       const findTextbox = async () =>
@@ -367,6 +467,7 @@ class BrowserReplyService {
     if (notLoggedIn) {
       throw new Error('Belum login di Threads pada Google Chrome.');
     }
+    await this._assertExpectedAccount(page);
 
     const findTextbox = async () =>
       page.evaluate(() => {
@@ -495,6 +596,7 @@ class BrowserReplyService {
       const browser = await this.getOrCreateBrowser();
       page = await browser.newPage();
       await page.bringToFront();
+      bringChromeToFront();
 
       for (let i = 0; i < items.length; i++) {
         if (this.abortRequested) break;
@@ -557,6 +659,7 @@ class BrowserReplyService {
       const browser = await this.getOrCreateBrowser();
       page = await browser.newPage();
       await page.bringToFront();
+      bringChromeToFront();
 
       const ownerUsername = (this.store.getSettings().threadsUsername || '').toLowerCase();
       const cutoffMs = maxAgeDays > 0 ? Date.now() - maxAgeDays * 86400 * 1000 : 0;

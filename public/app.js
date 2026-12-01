@@ -11,6 +11,7 @@ const TAB_META = {
 };
 
 let currentState = { workerActive: false, demoMode: true };
+const ACCOUNT_TYPE_LABEL = { cv: 'Jasa CV', affiliate: 'Affiliate', custom: 'Lainnya' };
 
 function showToast(msg, isError = false) {
   const el = $('#toast');
@@ -83,6 +84,13 @@ async function loadStatus() {
     $('#statReplied').textContent = stats.totalReplied;
     $('#statRules').textContent = `${stats.activeRules} / ${stats.totalRules}`;
 
+    renderAccounts(data.accounts || [], data.activeAccount);
+    const oq = data.outreachQuota;
+    if (oq) {
+      $('#statOutreach').textContent = oq.enabled ? `${oq.used} / ${oq.limit}` : 'Nonaktif';
+      $('#statAccountType').textContent = `Jenis akun: ${ACCOUNT_TYPE_LABEL[data.activeAccount?.type] || '-'}`;
+    }
+
     if (stats.quota) {
       const used = stats.quota.reply_quota_usage ?? 0;
       const total = stats.quota.reply_config?.quota_total ?? 1000;
@@ -114,7 +122,7 @@ async function loadLogs() {
         (l) => `
       <div class="log-item ${escapeHtml(l.type)}">
         <div>
-          <strong>[${escapeHtml(l.action)}]</strong> ${escapeHtml(l.message)}
+          ${l.account ? `<span class="log-account">@${escapeHtml(l.account)}</span>` : ''}<strong>[${escapeHtml(l.action)}]</strong> ${escapeHtml(l.message)}
         </div>
         <span class="log-time">${formatTime(l.timestamp)}</span>
       </div>`
@@ -292,11 +300,34 @@ async function loadSettings() {
       : 'Belum ada';
     $('#setAppId').value = settings.threadsAppId || '';
     $('#setGeminiModel').value = settings.geminiModel || 'gemini-3.8-flash';
+    if ($('#setOllamaUrl')) $('#setOllamaUrl').value = settings.ollamaUrl || 'http://localhost:11434';
+    if ($('#setOllamaModel')) $('#setOllamaModel').value = settings.ollamaModel || 'qwen2.5:1.5b';
+    if ($('#setAiProvider')) $('#setAiProvider').value = settings.aiProvider || 'auto';
+    if ($('#postProvider')) $('#postProvider').value = settings.aiProvider === 'gemini' ? 'gemini' : 'ollama';
+    if ($('#storyProvider')) $('#storyProvider').value = settings.aiProvider === 'gemini' ? 'gemini' : 'ollama';
+    api('/api/ollama/status')
+      .then((ol) => {
+        const badge = $('#ollamaStatusBadge');
+        if (!badge) return;
+        if (ol.connected) {
+          badge.textContent = `✓ Terhubung (${(ol.models || []).join(', ') || ol.activeModel})`;
+          badge.className = 'badge badge-success';
+        } else {
+          badge.textContent = 'Tidak aktif';
+          badge.className = 'badge badge-warning';
+        }
+      })
+      .catch(() => {});
     $('#setPollInterval').value = settings.pollIntervalSeconds || 60;
     $('#setMaxReplies').value = settings.maxRepliesPerRun || 10;
     $('#setDemoMode').checked = Boolean(settings.demoMode);
     $('#setDryRun').checked = Boolean(settings.dryRun);
     $('#postCustomPrompt').value = settings.autoPostPrompt || '';
+    $('#setOfferText').value = settings.offerText || '';
+    $('#setOutreachPrompt').value = settings.outreachPrompt || '';
+    $('#setMaxOutreachPerDay').value = settings.maxOutreachPerDay ?? 0;
+    $('#setOutreachDelay').value = settings.outreachDelaySeconds ?? 45;
+    $('#setOutreachCooldown').value = settings.outreachCooldownDays ?? 14;
   } catch (err) {
     showToast(err.message, true);
   }
@@ -448,6 +479,7 @@ $('#autoPostForm').addEventListener('submit', async (e) => {
     if (file) formData.append('image', file);
     formData.append('topic', $('#postTopic').value);
     formData.append('customPrompt', $('#postCustomPrompt').value);
+    if ($('#postProvider')) formData.append('provider', $('#postProvider').value);
 
     const res = await fetch('/api/autopost/generate', { method: 'POST', body: formData });
     const data = await res.json();
@@ -539,6 +571,9 @@ $('#btnSaveSettings').addEventListener('click', async () => {
         geminiApiKey: $('#setGeminiKey').value.trim() || undefined,
         apifyToken: $('#setApifyToken').value.trim() || undefined,
         geminiModel: $('#setGeminiModel').value,
+        ollamaUrl: $('#setOllamaUrl')?.value.trim() || 'http://localhost:11434',
+        ollamaModel: $('#setOllamaModel')?.value.trim() || 'qwen2.5:1.5b',
+        aiProvider: $('#setAiProvider')?.value || 'auto',
         pollIntervalSeconds: Number($('#setPollInterval').value) || 60,
         maxRepliesPerRun: Number($('#setMaxReplies').value) || 10,
         demoMode: $('#setDemoMode').checked,
@@ -859,9 +894,285 @@ $('#btnManualSearch').addEventListener('click', async () => {
   }
 });
 
+// ---------------------------------------------------------------
+// Multi-akun
+// ---------------------------------------------------------------
+function renderAccounts(accounts, active) {
+  const switcher = $('#accountSwitcher');
+  const activeId = active?.id;
+  const signature = JSON.stringify(accounts.map((a) => [a.id, a.label, a.username, a.type, a.isActive, a.hasToken]));
+  if (switcher.dataset.sig === signature) return;
+  switcher.dataset.sig = signature;
+
+  switcher.innerHTML = accounts
+    .map(
+      (a) =>
+        `<option value="${escapeHtml(a.id)}" ${a.id === activeId ? 'selected' : ''}>${escapeHtml(a.label)}${
+          a.username ? ` (@${escapeHtml(a.username)})` : ''
+        }</option>`
+    )
+    .join('');
+
+  $('#accountList').innerHTML = accounts
+    .map(
+      (a) => `
+      <div class="rule-item">
+        <div>
+          <strong>${escapeHtml(a.label)}</strong>
+          <span class="acc-type">${escapeHtml(ACCOUNT_TYPE_LABEL[a.type] || a.type)}</span>
+          ${a.isActive ? '<span class="badge badge-success">Aktif</span>' : ''}
+          <div class="muted">${a.username ? `@${escapeHtml(a.username)}` : 'Belum terhubung'} · ${
+            a.hasToken ? 'token tersimpan' : 'belum ada token'
+          }</div>
+        </div>
+        <div class="btn-row">
+          ${
+            a.isActive
+              ? ''
+              : `<button class="btn btn-secondary btn-sm" data-acc-activate="${escapeHtml(a.id)}">Pakai</button>
+                 <button class="btn btn-ghost btn-sm" data-acc-delete="${escapeHtml(a.id)}">Hapus</button>`
+          }
+        </div>
+      </div>`
+    )
+    .join('');
+}
+
+function refreshAfterAccountChange() {
+  $('#accountSwitcher').dataset.sig = '';
+  loadStatus();
+  loadLogs();
+  loadSettings();
+  loadProducts();
+  const activeTab = document.querySelector('.nav-btn.active')?.dataset.tab;
+  if (activeTab === 'inbox') loadInbox();
+  if (activeTab === 'outreach') loadOutreach();
+  if (activeTab === 'rules') loadRules();
+}
+
+async function activateAccount(id) {
+  try {
+    const res = await api(`/api/accounts/${encodeURIComponent(id)}/activate`, { method: 'POST' });
+    showToast(
+      res.workerStopped
+        ? `Pindah ke "${res.account.label}". Auto-reply dihentikan, aktifkan lagi jika perlu.`
+        : `Pindah ke "${res.account.label}".`
+    );
+  } catch (err) {
+    showToast(err.message, true);
+  } finally {
+    refreshAfterAccountChange();
+  }
+}
+
+$('#accountSwitcher').addEventListener('change', (e) => activateAccount(e.target.value));
+
+$('#accountList').addEventListener('click', async (e) => {
+  const activateId = e.target.dataset?.accActivate;
+  const deleteId = e.target.dataset?.accDelete;
+  if (activateId) return activateAccount(activateId);
+  if (deleteId) {
+    if (!confirm('Hapus akun ini beserta aturan, riwayat, dan produknya? Tindakan ini tidak bisa dibatalkan.')) return;
+    try {
+      await api(`/api/accounts/${encodeURIComponent(deleteId)}`, { method: 'DELETE' });
+      showToast('Akun dihapus.');
+      refreshAfterAccountChange();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+});
+
+$('#btnAddAccount').addEventListener('click', async () => {
+  const btn = $('#btnAddAccount');
+  btn.disabled = true;
+  try {
+    await api('/api/accounts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        label: $('#newAccLabel').value.trim(),
+        type: $('#newAccType').value,
+        threadsAccessToken: $('#newAccToken').value.trim(),
+      }),
+    });
+    $('#newAccLabel').value = '';
+    $('#newAccToken').value = '';
+    showToast('Akun ditambahkan. Klik "Pakai" untuk beralih ke akun tersebut.');
+    refreshAfterAccountChange();
+  } catch (err) {
+    showToast(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('#btnSavePersona').addEventListener('click', async () => {
+  try {
+    await api('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        offerText: $('#setOfferText').value,
+        outreachPrompt: $('#setOutreachPrompt').value,
+        maxOutreachPerDay: Math.max(0, Number($('#setMaxOutreachPerDay').value) || 0),
+        outreachDelaySeconds: Math.max(10, Number($('#setOutreachDelay').value) || 45),
+        outreachCooldownDays: Math.max(0, Number($('#setOutreachCooldown').value) || 0),
+      }),
+    });
+    showToast('Persona & batas outreach disimpan untuk akun aktif.');
+    loadStatus();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+// ---------------------------------------------------------------
+// Produk affiliate & cerita berantai
+// ---------------------------------------------------------------
+let storyProducts = [];
+
+async function loadProducts() {
+  try {
+    const { products } = await api('/api/products');
+    storyProducts = products || [];
+    const sel = $('#storyProduct');
+    sel.innerHTML = storyProducts.length
+      ? storyProducts
+          .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}${p.link ? '' : ' (tanpa link)'}</option>`)
+          .join('')
+      : '<option value="">Belum ada produk, tambahkan dulu</option>';
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+$('#btnAddProduct').addEventListener('click', async () => {
+  try {
+    await api('/api/products', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: $('#prodName').value,
+        link: $('#prodLink').value,
+        notes: $('#prodNotes').value,
+      }),
+    });
+    $('#prodName').value = '';
+    $('#prodLink').value = '';
+    $('#prodNotes').value = '';
+    showToast('Produk disimpan.');
+    loadProducts();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+$('#btnDeleteProduct').addEventListener('click', async () => {
+  const id = $('#storyProduct').value;
+  if (!id) return showToast('Pilih produk dulu.', true);
+  if (!confirm('Hapus produk terpilih?')) return;
+  try {
+    await api(`/api/products/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    showToast('Produk dihapus.');
+    loadProducts();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+function renderStoryParts(parts) {
+  const box = $('#storyPartsBox');
+  box.innerHTML = parts
+    .map(
+      (t, i) => `
+      <div class="story-part">
+        <div class="story-part-head">
+          <strong>${i === 0 ? 'Postingan utama' : `Balasan ${i}`}</strong>
+          <span class="muted"><span data-count="${i}">${t.length}</span> / 500</span>
+        </div>
+        <textarea rows="4" maxlength="500" data-story-part="${i}">${escapeHtml(t)}</textarea>
+      </div>`
+    )
+    .join('');
+  $('#btnPublishStory').classList.toggle('hidden', !parts.length);
+}
+
+$('#storyPartsBox').addEventListener('input', (e) => {
+  const idx = e.target.dataset?.storyPart;
+  if (idx === undefined) return;
+  const counter = document.querySelector(`[data-count="${idx}"]`);
+  if (counter) counter.textContent = e.target.value.length;
+});
+
+$('#btnGenerateStory').addEventListener('click', async () => {
+  const productId = $('#storyProduct').value;
+  if (!productId) return showToast('Tambahkan dan pilih produk dulu.', true);
+  const btn = $('#btnGenerateStory');
+  btn.disabled = true;
+  btn.textContent = 'Menulis cerita...';
+  try {
+    const res = await api('/api/autopost/story/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        productId,
+        angle: $('#storyAngle').value,
+        audience: $('#storyAudience').value,
+        tone: $('#storyTone').value,
+        partsCount: Number($('#storyParts').value) || 4,
+        linkMode: $('#storyLinkMode').value,
+        disclosure: $('#storyDisclosure').checked,
+        provider: $('#storyProvider')?.value || 'auto',
+      }),
+    });
+    renderStoryParts(res.parts);
+    const metaInfo = res.model ? `<p class="muted">✓ Dibuat oleh <strong>${escapeHtml(res.source)}</strong> (${escapeHtml(res.model)}, ${(res.durationMs / 1000).toFixed(1)}s)</p>` : '';
+    $('#storyWarnings').innerHTML =
+      metaInfo + (res.warnings || []).map((w) => `<p>⚠️ ${escapeHtml(w)}</p>`).join('');
+    showToast(`Cerita dibuat (${res.source} • ${res.model || ''}). Cek & edit dulu sebelum terbit.`);
+  } catch (err) {
+    renderStoryParts([]);
+    $('#storyWarnings').innerHTML = `<p style="color:var(--danger);">❌ ${escapeHtml(err.message)}</p>`;
+    showToast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Generate Cerita';
+  }
+});
+
+$('#btnPublishStory').addEventListener('click', async () => {
+  const parts = Array.from(document.querySelectorAll('[data-story-part]'))
+    .map((el) => el.value.trim())
+    .filter(Boolean);
+  if (!parts.length) return showToast('Isi thread masih kosong.', true);
+  const who = $('#sidebarUsername').textContent;
+  if (!confirm(`Terbitkan ${parts.length} bagian thread ke ${who}?`)) return;
+  const btn = $('#btnPublishStory');
+  btn.disabled = true;
+  btn.textContent = 'Menerbitkan...';
+  try {
+    const res = await api('/api/autopost/story/publish', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parts, imageUrl: $('#postImageUrl').value.trim() || undefined }),
+    });
+    showToast(`Thread ${res.published.count} bagian berhasil diterbitkan!`);
+    loadStatus();
+    loadLogs();
+  } catch (err) {
+    showToast(err.message, true);
+    loadLogs();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Terbitkan Thread Berantai';
+  }
+});
+
 loadStatus();
 loadLogs();
 loadSettings();
+loadProducts();
 setInterval(() => {
   if ($('#tab-dashboard').classList.contains('active')) {
     loadStatus();

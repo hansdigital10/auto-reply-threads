@@ -17,9 +17,33 @@ function maskToken(token) {
 function createApp({ store, threadsApi, aiService, apifySearch, browserReply, engine }) {
   const app = express();
 
-  app.use(cors());
+  // Aplikasi ini lokal: hanya halaman dari localhost yang boleh memanggil API-nya.
+  // (Tanpa ini, website mana pun yang kamu buka bisa memicu balasan dari akunmu.)
+  app.use(
+    cors({
+      origin: (origin, cb) => cb(null, !origin || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)),
+    })
+  );
   app.use(express.json({ limit: '5mb' }));
   app.use(express.static(path.join(__dirname, '../public')));
+
+  function httpError(status, message) {
+    const err = new Error(message);
+    err.status = status;
+    return err;
+  }
+
+  // Batas outreach per akun (anti-spam). Dipakai semua jalur balas ke postingan orang lain.
+  function assertOutreachAllowed() {
+    const quota = store.getOutreachQuota();
+    if (!quota.enabled) {
+      throw httpError(403, 'Outreach dinonaktifkan untuk akun ini (batas per hari = 0). Atur di Koneksi & Pengaturan.');
+    }
+    if (quota.remaining <= 0) {
+      throw httpError(429, `Batas outreach harian tercapai (${quota.used}/${quota.limit} dalam 24 jam terakhir).`);
+    }
+    return quota;
+  }
 
   // Healthcheck
   app.get('/api/health', (req, res) => {
@@ -55,6 +79,13 @@ function createApp({ store, threadsApi, aiService, apifySearch, browserReply, en
           geminiModel: settings.geminiModel,
           hasApifyToken: Boolean(apifySearch && apifySearch.hasToken()),
         },
+        accounts: store.listAccounts(),
+        activeAccount: {
+          id: settings.activeAccountId,
+          label: settings.activeAccountLabel,
+          type: settings.activeAccountType,
+        },
+        outreachQuota: store.getOutreachQuota(),
         stats: {
           totalReplied: repliedList.length,
           activeRules: rules.filter((r) => r.enabled).length,
@@ -75,9 +106,17 @@ function createApp({ store, threadsApi, aiService, apifySearch, browserReply, en
         return res.status(400).json({ ok: false, error: 'Daftar postingan kosong.' });
       }
 
+      const quota = assertOutreachAllowed();
+
       const targets = posts
-        .filter((p) => p && (p.id || p.permalink) && !store.hasReplied(p.id || p.permalink))
-        .slice(0, Math.min(25, Number(maxCount) || 10));
+        .filter(
+          (p) =>
+            p &&
+            (p.id || p.permalink) &&
+            !store.hasReplied(p.id || p.permalink) &&
+            !store.wasOutreachedRecently(p.username)
+        )
+        .slice(0, Math.min(25, Number(maxCount) || 10, quota.remaining));
 
       if (!targets.length) {
         return res.json({ ok: true, sent: 0, failed: 0, skipped: posts.length, results: [] });
@@ -120,7 +159,9 @@ function createApp({ store, threadsApi, aiService, apifySearch, browserReply, en
         if (!browserReply) {
           throw new Error('BrowserReplyService tidak tersedia.');
         }
-        batchResult = await browserReply.replyBatch(prepared, { delayMs: 1200 });
+        batchResult = await browserReply.replyBatch(prepared, {
+          delayMs: Math.max(1200, (Number(store.getSettings().outreachDelaySeconds) || 45) * 1000),
+        });
       }
 
       for (const r of batchResult.results) {
@@ -160,7 +201,7 @@ function createApp({ store, threadsApi, aiService, apifySearch, browserReply, en
       });
     } catch (err) {
       store.addLog('error', 'OUTREACH_BATCH_ERROR', `Gagal balas massal: ${err.message}`);
-      res.status(500).json({ ok: false, error: err.message });
+      res.status(err.status || 500).json({ ok: false, error: err.message });
     }
   });
 
@@ -197,6 +238,9 @@ function createApp({ store, threadsApi, aiService, apifySearch, browserReply, en
         'threadsName',
         'threadsAppId',
         'geminiModel',
+        'ollamaUrl',
+        'ollamaModel',
+        'aiProvider',
         'demoMode',
         'dryRun',
         'pollIntervalSeconds',
@@ -206,6 +250,11 @@ function createApp({ store, threadsApi, aiService, apifySearch, browserReply, en
         'keywordSearchEnabled',
         'keywordSearchType',
         'maxPublicRepliesPerRun',
+        'maxOutreachPerDay',
+        'outreachCooldownDays',
+        'outreachDelaySeconds',
+        'outreachPrompt',
+        'offerText',
         'aiSystemPrompt',
         'autoPostPrompt',
       ];
@@ -337,6 +386,181 @@ function createApp({ store, threadsApi, aiService, apifySearch, browserReply, en
     }
   });
 
+  // ---------------------------------------------------------------
+  // Multi-akun: banyak akun Threads, data (aturan, riwayat, persona) terpisah.
+  // ---------------------------------------------------------------
+  app.get('/api/accounts', (req, res) => {
+    res.json({
+      ok: true,
+      activeId: store.getActiveAccount().id,
+      accounts: store.listAccounts(),
+      types: ['cv', 'affiliate', 'custom'],
+    });
+  });
+
+  app.post('/api/accounts', async (req, res) => {
+    try {
+      const { label, type, threadsAccessToken } = req.body || {};
+      const token = String(threadsAccessToken || '').trim();
+      const settings = {};
+      let profile = null;
+      if (token) {
+        // Verifikasi dulu: kalau token salah, akun tidak dibuat.
+        profile = await threadsApi.getProfile(token);
+        settings.threadsAccessToken = token;
+        settings.threadsUserId = profile.id;
+        settings.threadsUsername = profile.username;
+        settings.threadsName = profile.name || profile.username;
+        settings.threadsProfilePic = profile.threads_profile_picture_url || '';
+        settings.demoMode = false;
+      }
+      const account = store.addAccount({
+        label: String(label || '').trim() || (profile ? `@${profile.username}` : ''),
+        type,
+        settings,
+      });
+      store.addLog('success', 'ACCOUNT_ADDED', `Akun "${account.label}" (${account.type}) ditambahkan.`);
+      res.status(201).json({ ok: true, account: store.toAccountView(account) });
+    } catch (err) {
+      res.status(err.status || 400).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.put('/api/accounts/:id', (req, res) => {
+    const { label, type, settings } = req.body || {};
+    const updated = store.updateAccount(req.params.id, { label, type, settings });
+    if (!updated) return res.status(404).json({ ok: false, error: 'Akun tidak ditemukan.' });
+    res.json({ ok: true, account: store.toAccountView(updated) });
+  });
+
+  app.delete('/api/accounts/:id', (req, res) => {
+    const result = store.deleteAccount(req.params.id);
+    if (!result.ok) return res.status(400).json({ ok: false, error: result.reason });
+    store.addLog('info', 'ACCOUNT_REMOVED', 'Akun dihapus.');
+    res.json({ ok: true });
+  });
+
+  app.post('/api/accounts/:id/activate', async (req, res) => {
+    try {
+      const target = store.getAccount(req.params.id);
+      if (!target) return res.status(404).json({ ok: false, error: 'Akun tidak ditemukan.' });
+      if (target.id === store.getActiveAccount().id) {
+        return res.json({ ok: true, account: store.toAccountView(target), workerStopped: false });
+      }
+      if (engine.isScanning) {
+        return res.status(409).json({
+          ok: false,
+          error: 'Scan sedang berjalan. Klik Stop atau tunggu selesai sebelum pindah akun.',
+        });
+      }
+      // Demi keamanan, worker dihentikan saat pindah akun supaya tidak membalas dari akun yang salah.
+      const wasRunning = Boolean(engine.getStatus().workerActive);
+      if (wasRunning) engine.stop();
+      if (browserReply) await browserReply.closeBrowser();
+      store.setActiveAccount(target.id);
+      store.addLog('info', 'ACCOUNT_SWITCHED', `Pindah ke akun "${target.label}".`);
+      res.json({ ok: true, account: store.toAccountView(target), workerStopped: wasRunning });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // Produk affiliate per akun (nama, link, catatan keunggulan asli).
+  app.get('/api/products', (req, res) => {
+    res.json({ ok: true, products: store.getProducts() });
+  });
+
+  app.post('/api/products', (req, res) => {
+    const { name, link, notes } = req.body || {};
+    if (!String(name || '').trim()) {
+      return res.status(400).json({ ok: false, error: 'Nama produk wajib diisi.' });
+    }
+    if (link && !/^https?:\/\//i.test(String(link).trim())) {
+      return res.status(400).json({ ok: false, error: 'Link harus diawali http:// atau https://' });
+    }
+    res.status(201).json({ ok: true, product: store.addProduct({ name, link, notes }) });
+  });
+
+  app.put('/api/products/:id', (req, res) => {
+    const updated = store.updateProduct(req.params.id, req.body || {});
+    if (!updated) return res.status(404).json({ ok: false, error: 'Produk tidak ditemukan.' });
+    res.json({ ok: true, product: updated });
+  });
+
+  app.delete('/api/products/:id', (req, res) => {
+    if (!store.deleteProduct(req.params.id)) {
+      return res.status(404).json({ ok: false, error: 'Produk tidak ditemukan.' });
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/ollama/status', async (req, res) => {
+    try {
+      const s = store.getSettings();
+      const info = await aiService.listOllamaModels();
+      res.json({
+        ok: true,
+        ...info,
+        activeModel: s.ollamaModel || 'qwen2.5:1.5b',
+        aiProvider: s.aiProvider || 'auto',
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // Cerita bersambung (thread berantai) untuk akun affiliate.
+  app.post('/api/autopost/story/generate', async (req, res) => {
+    try {
+      const { productId, product, angle, audience, tone, partsCount, linkMode, disclosure, provider } = req.body || {};
+      const picked = productId ? store.getProducts().find((p) => p.id === productId) : product;
+      if (!picked || !String(picked.name || '').trim()) {
+        return res.status(400).json({ ok: false, error: 'Pilih produk atau isi nama produk dulu.' });
+      }
+      const result = await aiService.generateStory({
+        product: picked,
+        angle: angle || '',
+        audience: audience || '',
+        tone: tone || 'santai',
+        partsCount,
+        linkMode: linkMode === 'last_part' ? 'last_part' : 'separate_reply',
+        disclosure: disclosure !== false,
+        provider,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post('/api/autopost/story/publish', async (req, res) => {
+    try {
+      const { parts, imageUrl } = req.body || {};
+      if (!Array.isArray(parts) || !parts.some((t) => String(t || '').trim())) {
+        return res.status(400).json({ ok: false, error: 'Isi thread wajib diisi.' });
+      }
+      if (parts.length > 10) {
+        return res.status(400).json({ ok: false, error: 'Maksimal 10 bagian per thread.' });
+      }
+      const published = await threadsApi.publishThreadChain({ parts, imageUrl });
+      store.addLog('success', 'STORY_PUBLISHED', `Thread cerita (${published.count} bagian) diterbitkan.`);
+      res.json({ ok: true, published });
+    } catch (err) {
+      const done = err.partialPublished ? err.partialPublished.length : 0;
+      store.addLog(
+        'error',
+        'STORY_PUBLISH_ERROR',
+        `Gagal menerbitkan thread cerita${done ? ` (bagian 1-${done} sudah terbit, gagal di bagian ${err.failedPart})` : ''}: ${err.message}`
+      );
+      res.status(err.status || 500).json({
+        ok: false,
+        error: err.message,
+        publishedCount: done,
+        failedPart: err.failedPart || 1,
+      });
+    }
+  });
+
   // Worker controls
   app.post('/api/worker/start', (req, res) => {
     const status = engine.start();
@@ -360,103 +584,6 @@ function createApp({ store, threadsApi, aiService, apifySearch, browserReply, en
       const summary = await engine.runOnce('manual');
       res.json({ ok: true, summary, worker: engine.getStatus() });
     } catch (err) {
-      res.status(500).json({ ok: false, error: err.message });
-    }
-  });
-
-  // Batch reply to multiple outreach posts at once using 1 Chrome tab
-  app.post('/api/outreach/reply-batch', async (req, res) => {
-    try {
-      const { posts, maxCount = 10, useAi = true } = req.body || {};
-      if (!Array.isArray(posts) || !posts.length) {
-        return res.status(400).json({ ok: false, error: 'Daftar postingan kosong.' });
-      }
-
-      const targets = posts
-        .filter((p) => p && (p.id || p.permalink) && !store.hasReplied(p.id || p.permalink))
-        .slice(0, Math.min(25, Number(maxCount) || 10));
-
-      if (!targets.length) {
-        return res.json({ ok: true, sent: 0, failed: 0, skipped: posts.length, results: [] });
-      }
-
-      // Generate AI replies in parallel first
-      const prepared = await Promise.all(
-        targets.map(async (p) => {
-          let replyText = (p.customText || '').trim();
-          let mode = 'manual';
-          if (useAi || !replyText) {
-            const aiRes = await aiService.generateReply({
-              postText: p.text || '',
-              commentText: p.text || '',
-              commentUsername: p.username || 'kak',
-              isOutreach: true,
-            });
-            replyText = aiRes.text;
-            mode = aiRes.source;
-          }
-          return {
-            postId: p.id || p.permalink,
-            postUrl: p.permalink || p.postUrl,
-            username: p.username || 'publik',
-            postText: p.text || '',
-            replyText,
-            mode,
-          };
-        })
-      );
-
-      let batchResult;
-      if (threadsApi.isDemoMode()) {
-        batchResult = {
-          sent: prepared.length,
-          failed: 0,
-          results: prepared.map((item) => ({ ...item, ok: true })),
-        };
-      } else {
-        if (!browserReply) {
-          throw new Error('BrowserReplyService tidak tersedia.');
-        }
-        batchResult = await browserReply.replyBatch(prepared, { delayMs: 1200 });
-      }
-
-      for (const r of batchResult.results) {
-        if (r.ok) {
-          store.markReplied({
-            commentId: r.postId,
-            threadId: r.postId,
-            username: r.username,
-            commentText: r.postText,
-            replyText: r.replyText,
-            replyId: `batch_${Date.now()}`,
-            ruleName: 'Outreach Batch AI (Chrome)',
-            mode: r.mode,
-            isDemo: threadsApi.isDemoMode(),
-          });
-        } else {
-          store.markFailedOutreach({
-            key: r.postUrl || r.postId,
-            postId: r.postId,
-            postUrl: r.postUrl,
-            error: r.error || 'Batch reply failed',
-          });
-        }
-      }
-
-      store.addLog(
-        batchResult.failed > 0 ? 'warning' : 'success',
-        'OUTREACH_BATCH_COMPLETE',
-        `Balas massal selesai: ${batchResult.sent} terkirim, ${batchResult.failed} gagal.`
-      );
-
-      res.json({
-        ok: true,
-        sent: batchResult.sent,
-        failed: batchResult.failed,
-        results: batchResult.results,
-      });
-    } catch (err) {
-      store.addLog('error', 'OUTREACH_BATCH_ERROR', `Gagal balas massal: ${err.message}`);
       res.status(500).json({ ok: false, error: err.message });
     }
   });
@@ -587,7 +714,7 @@ function createApp({ store, threadsApi, aiService, apifySearch, browserReply, en
       const enriched = posts.map((p) => ({
         ...p,
         alreadyReplied: store.hasReplied(p.id),
-        repliedInfo: store.data.repliedComments[p.id] || null,
+        repliedInfo: store.getRepliedMap()[p.id] || null,
       }));
       res.json({ ok: true, posts: enriched, provider: usedProvider, demoMode: threadsApi.isDemoMode() });
     } catch (err) {
@@ -614,103 +741,6 @@ function createApp({ store, threadsApi, aiService, apifySearch, browserReply, en
     }
   });
 
-  // Batch reply to multiple outreach posts at once using 1 Chrome tab
-  app.post('/api/outreach/reply-batch', async (req, res) => {
-    try {
-      const { posts, maxCount = 10, useAi = true } = req.body || {};
-      if (!Array.isArray(posts) || !posts.length) {
-        return res.status(400).json({ ok: false, error: 'Daftar postingan kosong.' });
-      }
-
-      const targets = posts
-        .filter((p) => p && (p.id || p.permalink) && !store.hasReplied(p.id || p.permalink))
-        .slice(0, Math.min(25, Number(maxCount) || 10));
-
-      if (!targets.length) {
-        return res.json({ ok: true, sent: 0, failed: 0, skipped: posts.length, results: [] });
-      }
-
-      // Generate AI replies in parallel first
-      const prepared = await Promise.all(
-        targets.map(async (p) => {
-          let replyText = (p.customText || '').trim();
-          let mode = 'manual';
-          if (useAi || !replyText) {
-            const aiRes = await aiService.generateReply({
-              postText: p.text || '',
-              commentText: p.text || '',
-              commentUsername: p.username || 'kak',
-              isOutreach: true,
-            });
-            replyText = aiRes.text;
-            mode = aiRes.source;
-          }
-          return {
-            postId: p.id || p.permalink,
-            postUrl: p.permalink || p.postUrl,
-            username: p.username || 'publik',
-            postText: p.text || '',
-            replyText,
-            mode,
-          };
-        })
-      );
-
-      let batchResult;
-      if (threadsApi.isDemoMode()) {
-        batchResult = {
-          sent: prepared.length,
-          failed: 0,
-          results: prepared.map((item) => ({ ...item, ok: true })),
-        };
-      } else {
-        if (!browserReply) {
-          throw new Error('BrowserReplyService tidak tersedia.');
-        }
-        batchResult = await browserReply.replyBatch(prepared, { delayMs: 1200 });
-      }
-
-      for (const r of batchResult.results) {
-        if (r.ok) {
-          store.markReplied({
-            commentId: r.postId,
-            threadId: r.postId,
-            username: r.username,
-            commentText: r.postText,
-            replyText: r.replyText,
-            replyId: `batch_${Date.now()}`,
-            ruleName: 'Outreach Batch AI (Chrome)',
-            mode: r.mode,
-            isDemo: threadsApi.isDemoMode(),
-          });
-        } else {
-          store.markFailedOutreach({
-            key: r.postUrl || r.postId,
-            postId: r.postId,
-            postUrl: r.postUrl,
-            error: r.error || 'Batch reply failed',
-          });
-        }
-      }
-
-      store.addLog(
-        batchResult.failed > 0 ? 'warning' : 'success',
-        'OUTREACH_BATCH_COMPLETE',
-        `Balas massal selesai: ${batchResult.sent} terkirim, ${batchResult.failed} gagal.`
-      );
-
-      res.json({
-        ok: true,
-        sent: batchResult.sent,
-        failed: batchResult.failed,
-        results: batchResult.results,
-      });
-    } catch (err) {
-      store.addLog('error', 'OUTREACH_BATCH_ERROR', `Gagal balas massal: ${err.message}`);
-      res.status(500).json({ ok: false, error: err.message });
-    }
-  });
-
   // Browser Session status & login window for direct outreach replies
   app.get('/api/browser/status', (req, res) => {
     if (!browserReply) {
@@ -731,109 +761,16 @@ function createApp({ store, threadsApi, aiService, apifySearch, browserReply, en
     }
   });
 
-  // Batch reply to multiple outreach posts at once using 1 Chrome tab
-  app.post('/api/outreach/reply-batch', async (req, res) => {
-    try {
-      const { posts, maxCount = 10, useAi = true } = req.body || {};
-      if (!Array.isArray(posts) || !posts.length) {
-        return res.status(400).json({ ok: false, error: 'Daftar postingan kosong.' });
-      }
-
-      const targets = posts
-        .filter((p) => p && (p.id || p.permalink) && !store.hasReplied(p.id || p.permalink))
-        .slice(0, Math.min(25, Number(maxCount) || 10));
-
-      if (!targets.length) {
-        return res.json({ ok: true, sent: 0, failed: 0, skipped: posts.length, results: [] });
-      }
-
-      // Generate AI replies in parallel first
-      const prepared = await Promise.all(
-        targets.map(async (p) => {
-          let replyText = (p.customText || '').trim();
-          let mode = 'manual';
-          if (useAi || !replyText) {
-            const aiRes = await aiService.generateReply({
-              postText: p.text || '',
-              commentText: p.text || '',
-              commentUsername: p.username || 'kak',
-              isOutreach: true,
-            });
-            replyText = aiRes.text;
-            mode = aiRes.source;
-          }
-          return {
-            postId: p.id || p.permalink,
-            postUrl: p.permalink || p.postUrl,
-            username: p.username || 'publik',
-            postText: p.text || '',
-            replyText,
-            mode,
-          };
-        })
-      );
-
-      let batchResult;
-      if (threadsApi.isDemoMode()) {
-        batchResult = {
-          sent: prepared.length,
-          failed: 0,
-          results: prepared.map((item) => ({ ...item, ok: true })),
-        };
-      } else {
-        if (!browserReply) {
-          throw new Error('BrowserReplyService tidak tersedia.');
-        }
-        batchResult = await browserReply.replyBatch(prepared, { delayMs: 1200 });
-      }
-
-      for (const r of batchResult.results) {
-        if (r.ok) {
-          store.markReplied({
-            commentId: r.postId,
-            threadId: r.postId,
-            username: r.username,
-            commentText: r.postText,
-            replyText: r.replyText,
-            replyId: `batch_${Date.now()}`,
-            ruleName: 'Outreach Batch AI (Chrome)',
-            mode: r.mode,
-            isDemo: threadsApi.isDemoMode(),
-          });
-        } else {
-          store.markFailedOutreach({
-            key: r.postUrl || r.postId,
-            postId: r.postId,
-            postUrl: r.postUrl,
-            error: r.error || 'Batch reply failed',
-          });
-        }
-      }
-
-      store.addLog(
-        batchResult.failed > 0 ? 'warning' : 'success',
-        'OUTREACH_BATCH_COMPLETE',
-        `Balas massal selesai: ${batchResult.sent} terkirim, ${batchResult.failed} gagal.`
-      );
-
-      res.json({
-        ok: true,
-        sent: batchResult.sent,
-        failed: batchResult.failed,
-        results: batchResult.results,
-      });
-    } catch (err) {
-      store.addLog('error', 'OUTREACH_BATCH_ERROR', `Gagal balas massal: ${err.message}`);
-      res.status(500).json({ ok: false, error: err.message });
-    }
-  });
-
   // Direct reply to any public Threads post (via Browser Session or Demo Mode)
   app.post('/api/outreach/reply', async (req, res) => {
     try {
       const { postId, postUrl, postText, username, text, useAi } = req.body || {};
       if (!postId && !postUrl) {
         return res.status(400).json({ ok: false, error: 'postId atau postUrl wajib diisi.' });
+      }
+      assertOutreachAllowed();
+      if (store.wasOutreachedRecently(username)) {
+        throw httpError(409, `@${username} sudah pernah kamu balas lewat outreach dalam beberapa hari terakhir (cooldown).`);
       }
 
       let finalReply = (text || '').trim();
@@ -879,8 +816,10 @@ function createApp({ store, threadsApi, aiService, apifySearch, browserReply, en
       );
       res.json({ ok: true, result, replyText: finalReply });
     } catch (err) {
+      // Kegagalan teknis ditandai agar tidak diulang terus. Penolakan karena batas
+      // harian / cooldown (err.status) tidak ditandai gagal.
       const failKey = req.body?.postUrl || req.body?.postId;
-      if (failKey) {
+      if (failKey && !err.status) {
         store.markFailedOutreach({
           key: failKey,
           postId: req.body?.postId || '',
@@ -889,104 +828,7 @@ function createApp({ store, threadsApi, aiService, apifySearch, browserReply, en
         });
       }
       store.addLog('error', 'OUTREACH_REPLY_ERROR', `Gagal membalas postingan: ${err.message}`);
-      res.status(500).json({ ok: false, error: err.message });
-    }
-  });
-
-  // Batch reply to multiple outreach posts at once using 1 Chrome tab
-  app.post('/api/outreach/reply-batch', async (req, res) => {
-    try {
-      const { posts, maxCount = 10, useAi = true } = req.body || {};
-      if (!Array.isArray(posts) || !posts.length) {
-        return res.status(400).json({ ok: false, error: 'Daftar postingan kosong.' });
-      }
-
-      const targets = posts
-        .filter((p) => p && (p.id || p.permalink) && !store.hasReplied(p.id || p.permalink))
-        .slice(0, Math.min(25, Number(maxCount) || 10));
-
-      if (!targets.length) {
-        return res.json({ ok: true, sent: 0, failed: 0, skipped: posts.length, results: [] });
-      }
-
-      // Generate AI replies in parallel first
-      const prepared = await Promise.all(
-        targets.map(async (p) => {
-          let replyText = (p.customText || '').trim();
-          let mode = 'manual';
-          if (useAi || !replyText) {
-            const aiRes = await aiService.generateReply({
-              postText: p.text || '',
-              commentText: p.text || '',
-              commentUsername: p.username || 'kak',
-              isOutreach: true,
-            });
-            replyText = aiRes.text;
-            mode = aiRes.source;
-          }
-          return {
-            postId: p.id || p.permalink,
-            postUrl: p.permalink || p.postUrl,
-            username: p.username || 'publik',
-            postText: p.text || '',
-            replyText,
-            mode,
-          };
-        })
-      );
-
-      let batchResult;
-      if (threadsApi.isDemoMode()) {
-        batchResult = {
-          sent: prepared.length,
-          failed: 0,
-          results: prepared.map((item) => ({ ...item, ok: true })),
-        };
-      } else {
-        if (!browserReply) {
-          throw new Error('BrowserReplyService tidak tersedia.');
-        }
-        batchResult = await browserReply.replyBatch(prepared, { delayMs: 1200 });
-      }
-
-      for (const r of batchResult.results) {
-        if (r.ok) {
-          store.markReplied({
-            commentId: r.postId,
-            threadId: r.postId,
-            username: r.username,
-            commentText: r.postText,
-            replyText: r.replyText,
-            replyId: `batch_${Date.now()}`,
-            ruleName: 'Outreach Batch AI (Chrome)',
-            mode: r.mode,
-            isDemo: threadsApi.isDemoMode(),
-          });
-        } else {
-          store.markFailedOutreach({
-            key: r.postUrl || r.postId,
-            postId: r.postId,
-            postUrl: r.postUrl,
-            error: r.error || 'Batch reply failed',
-          });
-        }
-      }
-
-      store.addLog(
-        batchResult.failed > 0 ? 'warning' : 'success',
-        'OUTREACH_BATCH_COMPLETE',
-        `Balas massal selesai: ${batchResult.sent} terkirim, ${batchResult.failed} gagal.`
-      );
-
-      res.json({
-        ok: true,
-        sent: batchResult.sent,
-        failed: batchResult.failed,
-        results: batchResult.results,
-      });
-    } catch (err) {
-      store.addLog('error', 'OUTREACH_BATCH_ERROR', `Gagal balas massal: ${err.message}`);
-      res.status(500).json({ ok: false, error: err.message });
+      res.status(err.status || 500).json({ ok: false, error: err.message });
     }
   });
 
@@ -1042,103 +884,6 @@ function createApp({ store, threadsApi, aiService, apifySearch, browserReply, en
     }
   });
 
-  // Batch reply to multiple outreach posts at once using 1 Chrome tab
-  app.post('/api/outreach/reply-batch', async (req, res) => {
-    try {
-      const { posts, maxCount = 10, useAi = true } = req.body || {};
-      if (!Array.isArray(posts) || !posts.length) {
-        return res.status(400).json({ ok: false, error: 'Daftar postingan kosong.' });
-      }
-
-      const targets = posts
-        .filter((p) => p && (p.id || p.permalink) && !store.hasReplied(p.id || p.permalink))
-        .slice(0, Math.min(25, Number(maxCount) || 10));
-
-      if (!targets.length) {
-        return res.json({ ok: true, sent: 0, failed: 0, skipped: posts.length, results: [] });
-      }
-
-      // Generate AI replies in parallel first
-      const prepared = await Promise.all(
-        targets.map(async (p) => {
-          let replyText = (p.customText || '').trim();
-          let mode = 'manual';
-          if (useAi || !replyText) {
-            const aiRes = await aiService.generateReply({
-              postText: p.text || '',
-              commentText: p.text || '',
-              commentUsername: p.username || 'kak',
-              isOutreach: true,
-            });
-            replyText = aiRes.text;
-            mode = aiRes.source;
-          }
-          return {
-            postId: p.id || p.permalink,
-            postUrl: p.permalink || p.postUrl,
-            username: p.username || 'publik',
-            postText: p.text || '',
-            replyText,
-            mode,
-          };
-        })
-      );
-
-      let batchResult;
-      if (threadsApi.isDemoMode()) {
-        batchResult = {
-          sent: prepared.length,
-          failed: 0,
-          results: prepared.map((item) => ({ ...item, ok: true })),
-        };
-      } else {
-        if (!browserReply) {
-          throw new Error('BrowserReplyService tidak tersedia.');
-        }
-        batchResult = await browserReply.replyBatch(prepared, { delayMs: 1200 });
-      }
-
-      for (const r of batchResult.results) {
-        if (r.ok) {
-          store.markReplied({
-            commentId: r.postId,
-            threadId: r.postId,
-            username: r.username,
-            commentText: r.postText,
-            replyText: r.replyText,
-            replyId: `batch_${Date.now()}`,
-            ruleName: 'Outreach Batch AI (Chrome)',
-            mode: r.mode,
-            isDemo: threadsApi.isDemoMode(),
-          });
-        } else {
-          store.markFailedOutreach({
-            key: r.postUrl || r.postId,
-            postId: r.postId,
-            postUrl: r.postUrl,
-            error: r.error || 'Batch reply failed',
-          });
-        }
-      }
-
-      store.addLog(
-        batchResult.failed > 0 ? 'warning' : 'success',
-        'OUTREACH_BATCH_COMPLETE',
-        `Balas massal selesai: ${batchResult.sent} terkirim, ${batchResult.failed} gagal.`
-      );
-
-      res.json({
-        ok: true,
-        sent: batchResult.sent,
-        failed: batchResult.failed,
-        results: batchResult.results,
-      });
-    } catch (err) {
-      store.addLog('error', 'OUTREACH_BATCH_ERROR', `Gagal balas massal: ${err.message}`);
-      res.status(500).json({ ok: false, error: err.message });
-    }
-  });
-
   // Threads & Comments Inbox
   app.get('/api/threads', async (req, res) => {
     try {
@@ -1154,7 +899,7 @@ function createApp({ store, threadsApi, aiService, apifySearch, browserReply, en
           const mappedReplies = replies.map((r) => ({
             ...r,
             alreadyReplied: store.hasReplied(r.id),
-            repliedInfo: store.data.repliedComments[r.id] || null,
+            repliedInfo: store.getRepliedMap()[r.id] || null,
           }));
           return { ...t, replies: mappedReplies };
         })
@@ -1229,6 +974,7 @@ function createApp({ store, threadsApi, aiService, apifySearch, browserReply, en
     try {
       const topic = req.body?.topic || '';
       const customPrompt = req.body?.customPrompt || '';
+      const provider = req.body?.provider || undefined;
       let imageBase64 = null;
       let mimeType = null;
 
@@ -1242,106 +988,10 @@ function createApp({ store, threadsApi, aiService, apifySearch, browserReply, en
         mimeType,
         topic,
         customPrompt,
+        provider,
       });
       res.json({ ok: true, ...result });
     } catch (err) {
-      res.status(500).json({ ok: false, error: err.message });
-    }
-  });
-
-  // Batch reply to multiple outreach posts at once using 1 Chrome tab
-  app.post('/api/outreach/reply-batch', async (req, res) => {
-    try {
-      const { posts, maxCount = 10, useAi = true } = req.body || {};
-      if (!Array.isArray(posts) || !posts.length) {
-        return res.status(400).json({ ok: false, error: 'Daftar postingan kosong.' });
-      }
-
-      const targets = posts
-        .filter((p) => p && (p.id || p.permalink) && !store.hasReplied(p.id || p.permalink))
-        .slice(0, Math.min(25, Number(maxCount) || 10));
-
-      if (!targets.length) {
-        return res.json({ ok: true, sent: 0, failed: 0, skipped: posts.length, results: [] });
-      }
-
-      // Generate AI replies in parallel first
-      const prepared = await Promise.all(
-        targets.map(async (p) => {
-          let replyText = (p.customText || '').trim();
-          let mode = 'manual';
-          if (useAi || !replyText) {
-            const aiRes = await aiService.generateReply({
-              postText: p.text || '',
-              commentText: p.text || '',
-              commentUsername: p.username || 'kak',
-              isOutreach: true,
-            });
-            replyText = aiRes.text;
-            mode = aiRes.source;
-          }
-          return {
-            postId: p.id || p.permalink,
-            postUrl: p.permalink || p.postUrl,
-            username: p.username || 'publik',
-            postText: p.text || '',
-            replyText,
-            mode,
-          };
-        })
-      );
-
-      let batchResult;
-      if (threadsApi.isDemoMode()) {
-        batchResult = {
-          sent: prepared.length,
-          failed: 0,
-          results: prepared.map((item) => ({ ...item, ok: true })),
-        };
-      } else {
-        if (!browserReply) {
-          throw new Error('BrowserReplyService tidak tersedia.');
-        }
-        batchResult = await browserReply.replyBatch(prepared, { delayMs: 1200 });
-      }
-
-      for (const r of batchResult.results) {
-        if (r.ok) {
-          store.markReplied({
-            commentId: r.postId,
-            threadId: r.postId,
-            username: r.username,
-            commentText: r.postText,
-            replyText: r.replyText,
-            replyId: `batch_${Date.now()}`,
-            ruleName: 'Outreach Batch AI (Chrome)',
-            mode: r.mode,
-            isDemo: threadsApi.isDemoMode(),
-          });
-        } else {
-          store.markFailedOutreach({
-            key: r.postUrl || r.postId,
-            postId: r.postId,
-            postUrl: r.postUrl,
-            error: r.error || 'Batch reply failed',
-          });
-        }
-      }
-
-      store.addLog(
-        batchResult.failed > 0 ? 'warning' : 'success',
-        'OUTREACH_BATCH_COMPLETE',
-        `Balas massal selesai: ${batchResult.sent} terkirim, ${batchResult.failed} gagal.`
-      );
-
-      res.json({
-        ok: true,
-        sent: batchResult.sent,
-        failed: batchResult.failed,
-        results: batchResult.results,
-      });
-    } catch (err) {
-      store.addLog('error', 'OUTREACH_BATCH_ERROR', `Gagal balas massal: ${err.message}`);
       res.status(500).json({ ok: false, error: err.message });
     }
   });

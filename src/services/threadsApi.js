@@ -277,10 +277,45 @@ class ThreadsApiService {
     return { id: published.id, text: cleanText, creationId: container.id };
   }
 
+  // Terbitkan cerita bersambung: bagian 1 sebagai postingan, bagian berikutnya
+  // sebagai balasan ke bagian sebelumnya (thread berantai milik sendiri).
+  async publishThreadChain({ parts, imageUrl, delayMs = 3000 }) {
+    const cleanParts = (Array.isArray(parts) ? parts : [])
+      .map((t) => sanitizeThreadsText(t))
+      .filter(Boolean);
+    if (!cleanParts.length) {
+      throw new ThreadsApiError('Isi thread tidak boleh kosong.', 400);
+    }
+
+    const first = await this.publishPost({ text: cleanParts[0], imageUrl });
+    const published = [{ id: first.id, text: cleanParts[0], permalink: first.permalink || '' }];
+
+    let previousId = first.id;
+    for (let i = 1; i < cleanParts.length; i++) {
+      if (delayMs > 0) await sleep(this.isDemoMode() ? 0 : delayMs);
+      try {
+        let reply;
+        if (this.isDemoMode()) {
+          const created = this.store.addDemoReplyFromOwner(first.id, previousId, cleanParts[i]);
+          reply = { id: created?.id || `demo_reply_${Date.now()}_${i}`, demo: true };
+        } else {
+          reply = await this.publishReply({ replyToId: previousId, text: cleanParts[i] });
+        }
+        published.push({ id: reply.id, text: cleanParts[i] });
+        previousId = reply.id;
+      } catch (err) {
+        err.partialPublished = published;
+        err.failedPart = i + 1;
+        throw err;
+      }
+    }
+    return { rootId: first.id, count: published.length, parts: published, demo: Boolean(first.demo) };
+  }
+
   async getPublishingLimit() {
     const settings = this.store.getSettings();
     if (this.isDemoMode()) {
-      const repliedCount = Object.keys(this.store.data.repliedComments || {}).length;
+      const repliedCount = Object.keys(this.store.getRepliedMap() || {}).length;
       return {
         quota_usage: this.store.getDemoThreads().length,
         config: { quota_total: 250 },

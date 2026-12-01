@@ -18,7 +18,7 @@ const engine = new AutoReplyEngine(store, threadsApi, aiService, apifySearch, br
 
 const app = createApp({ store, threadsApi, aiService, apifySearch, browserReply, engine });
 
-const server = app.listen(PORT, () => {
+const server = app.listen(PORT, '127.0.0.1', () => {
   console.log(`Threads Auto-Reply Studio berjalan di http://localhost:${PORT}`);
   engine.restoreIfEnabled();
 });

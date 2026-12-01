@@ -50,7 +50,7 @@ test('matchRule supports contains, exact, regex, and ignores disabled or invalid
 });
 
 test('End-to-end API: health, rules CRUD, simulate, auto-reply scan, autopost, worker', async () => {
-  const { tmpDir, engine, app } = createTestEnv();
+  const { tmpDir, store, engine, app, aiService } = createTestEnv();
   const server = http.createServer(app);
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
@@ -125,6 +125,31 @@ test('End-to-end API: health, rules CRUD, simulate, auto-reply scan, autopost, w
     assert.equal(searchRes.posts.length, 1);
     assert.equal(searchRes.posts[0].alreadyReplied, true);
 
+    // Second scan should skip all already-replied
+    const scan2 = await (await fetch(`${baseUrl}/api/worker/scan-now`, { method: 'POST' })).json();
+    assert.equal(scan2.ok, true);
+    assert.equal(scan2.summary.replied, 0);
+
+    // 6. Add new demo comment (template rule) and scan again
+    const demoCommentRes = await fetch(`${baseUrl}/api/demo/comment`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        threadId: 'demo_thread_1',
+        username: 'pembeli_baru',
+        text: 'Spill link dong!',
+      }),
+    });
+    assert.equal(demoCommentRes.status, 201);
+
+    const scan3 = await (await fetch(`${baseUrl}/api/worker/scan-now`, { method: 'POST' })).json();
+    assert.equal(scan3.summary.replied, 1);
+    assert.equal(scan3.summary.details[0].username, 'pembeli_baru');
+
+    // Enable mocked Gemini for outreach draft & manual reply tests
+    store.updateSettings({ geminiApiKey: 'test-gemini-key-123456' });
+    aiService.callGemini = async () => 'Semangat @pejuang_loker! Semoga segera ketemu kerjaan terbaik ya 🙏';
+
     // Outreach draft-reply & Apify item normalizer
     const draftRes = await (
       await fetch(`${baseUrl}/api/outreach/draft-reply`, {
@@ -183,31 +208,10 @@ test('End-to-end API: health, rules CRUD, simulate, auto-reply scan, autopost, w
     assert.ok(outreachReplyRes.replyText.length > 5);
 
     // Failed outreach tracking prevents repeated retries
-    const { store } = createTestEnv();
-    assert.equal(store.hasFailedOutreach('https://www.threads.com/@x/post/1'), false);
-    store.markFailedOutreach({ key: 'https://www.threads.com/@x/post/1', error: 'timeout' });
-    assert.equal(store.hasFailedOutreach('https://www.threads.com/@x/post/1'), true);
-
-    // Second scan should skip all already-replied + owner's own replies
-    const scan2 = await (await fetch(`${baseUrl}/api/worker/scan-now`, { method: 'POST' })).json();
-    assert.equal(scan2.ok, true);
-    assert.equal(scan2.summary.replied, 0);
-
-    // 6. Add new demo comment and scan again
-    const demoCommentRes = await fetch(`${baseUrl}/api/demo/comment`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        threadId: 'demo_thread_1',
-        username: 'pembeli_baru',
-        text: 'Spill link dong!',
-      }),
-    });
-    assert.equal(demoCommentRes.status, 201);
-
-    const scan3 = await (await fetch(`${baseUrl}/api/worker/scan-now`, { method: 'POST' })).json();
-    assert.equal(scan3.summary.replied, 1);
-    assert.equal(scan3.summary.details[0].username, 'pembeli_baru');
+    const { store: isolatedStore } = createTestEnv();
+    assert.equal(isolatedStore.hasFailedOutreach('https://www.threads.com/@x/post/1'), false);
+    isolatedStore.markFailedOutreach({ key: 'https://www.threads.com/@x/post/1', error: 'timeout' });
+    assert.equal(isolatedStore.hasFailedOutreach('https://www.threads.com/@x/post/1'), true);
 
     // 7. Auto-Post Generate & Publish
     const genRes = await (
@@ -238,6 +242,126 @@ test('End-to-end API: health, rules CRUD, simulate, auto-reply scan, autopost, w
   } finally {
     engine.stop();
     await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('AI mode never sends raw template and rewrites or returns ai-failed on similarity', async () => {
+  const { tmpDir, store: aiStore, aiService } = createTestEnv();
+  try {
+    const aiFb = aiService.buildFallbackReply({
+      commentUsername: 'budi',
+      commentText: 'harga?',
+      ruleTemplate: 'Halo @{username} template rahasia',
+      mode: 'ai',
+    });
+    assert.ok(aiFb.length > 10 && !aiFb.includes('template rahasia'));
+    assert.equal(
+      aiService.buildFallbackReply({
+        commentUsername: 'budi',
+        commentText: 'harga?',
+        ruleTemplate: 'Halo @{username} template rahasia',
+        mode: 'template',
+      }),
+      'Halo @budi template rahasia'
+    );
+
+    aiStore.updateSettings({ geminiApiKey: 'test-gemini-key-123456' });
+    let calls = 0;
+    aiService.callGemini = async () => {
+      calls++;
+      if (calls === 1) return 'Halo @budi, cek info lengkapnya di bio ya kak!';
+      return 'Siap @budi, detail lengkap dan harganya bisa langsung dilihat di bio ya!';
+    };
+    const rewritten = await aiService.generateReply({
+      postText: 'Promo CV',
+      commentText: 'Berapa kak?',
+      commentUsername: 'budi',
+      ruleTemplate: 'Halo @{username}, cek info lengkapnya di bio ya kak!',
+      mode: 'ai',
+    });
+    assert.equal(calls, 2);
+    assert.equal(rewritten.source, 'gemini');
+    assert.ok(rewritten.text.includes('detail lengkap'));
+
+    aiService.callGemini = async () => 'Halo @budi, cek info lengkapnya di bio ya kak!';
+    const failedSimilar = await aiService.generateReply({
+      postText: 'Promo CV',
+      commentText: 'Berapa kak?',
+      commentUsername: 'budi',
+      ruleTemplate: 'Halo @{username}, cek info lengkapnya di bio ya kak!',
+      mode: 'ai',
+    });
+    assert.equal(failedSimilar.source, 'local-fallback');
+    assert.ok(failedSimilar.text.length > 10 && !failedSimilar.text.includes('cek info lengkapnya di bio ya kak!'));
+
+    // Verify Ollama provider & antislop-copywriting rules wiring + 2-stage story validator
+    aiService.callOllama = async ({ systemInstruction }) => {
+      assert.ok(systemInstruction.includes('ATURAN COPYWRITING ANTI-SLOP'));
+      return 'Banyak HRD pakai sistem ATS sekarang. Kalau CV belum rapi, sering kelewat sebelum dibaca.';
+    };
+    const olPost = await aiService.generatePost({
+      topic: 'Jasa CV ATS',
+      provider: 'ollama',
+    });
+    assert.equal(olPost.source, 'ollama');
+    assert.ok(olPost.text.includes('ATS'));
+
+    // Validator catches leaked instruction & missing product
+    const badValidation = aiService.validateStory(
+      {
+        parts: [
+          { part: 1, role: 'hook', text: 'Buat cerita tentang seseorang yang lihat produk ini.' },
+          { part: 2, role: 'product_intro', text: 'Ini bagus banget diskon 50% Rp 10ribu.' },
+          { part: 3, role: 'closing', text: 'Cek ya kak.' },
+        ],
+      },
+      {
+        productContext: { name: 'Mini Bricks Lucu', notes: 'warna-warni' },
+        storyDirection: { angle: 'lihat-lihat' },
+        roles: ['hook', 'product_intro', 'closing'],
+      }
+    );
+    assert.equal(badValidation.ok, false);
+    assert.ok(badValidation.issues.length >= 2);
+
+    // 2-stage story generation with Ollama (plan + write)
+    aiService.callOllama = async ({ prompt, systemInstruction, returnMeta }) => {
+      assert.ok(systemInstruction.includes('ATURAN COPYWRITING ANTI-SLOP'));
+      const out = prompt.includes('STORY_PLAN:')
+        ? JSON.stringify({
+            hook: 'Niatnya cuma nemenin teman ke toko hobi sore tadi.',
+            parts: [
+              { part: 1, role: 'hook', text: 'Niatnya cuma nemenin teman ke toko hobi sore tadi.' },
+              { part: 2, role: 'product_intro', text: 'Eh malah lihat Mini Bricks Lucu warna-warni buat pajangan meja.' },
+              { part: 3, role: 'closing', text: 'Yang suka koleksi miniatur, coba cek detail Mini Bricks Lucu di balasan bawah.' },
+            ],
+          })
+        : JSON.stringify({
+            hookIdea: 'Niatnya cuma nemenin teman',
+            protagonistSituation: 'lagi di toko hobi',
+            conflict: 'padahal ga niat beli',
+            productBridge: 'lihat pajangan meja',
+            readerValue: 'warna-warni lucu',
+            closingAngle: 'cek di bawah',
+          });
+      return returnMeta ? { text: out, model: 'qwen2.5:1.5b', durationMs: 10 } : out;
+    };
+    const olStory = await aiService.generateStory({
+      product: { name: 'Mini Bricks Lucu', link: 'https://example.com/bricks', notes: 'warna-warni, pajangan meja' },
+      partsCount: 3,
+      provider: 'ollama',
+    });
+    assert.equal(olStory.source, 'ollama');
+    assert.equal(olStory.parts.length, 4);
+
+    // When strict Gemini fails, must throw real error (no fake static template)
+    aiStore.updateSettings({ geminiApiKey: '' });
+    await assert.rejects(
+      () => aiService.generateStory({ product: { name: 'Test' }, partsCount: 3, provider: 'gemini' }),
+      /Gemini API Key/
+    );
+  } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
